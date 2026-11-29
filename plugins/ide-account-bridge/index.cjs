@@ -688,6 +688,8 @@ var CredentialCache = class {
     this.cached = void 0;
     this.invalid = false;
     this.forceReread = false;
+    this.allowCachedFallback = false;
+    this.rejected = false;
     this.reads = 0;
     this.exchanges = 0;
   }
@@ -704,6 +706,8 @@ var CredentialCache = class {
     if (this.invalid) {
       this.invalid = false;
       this.forceReread = true;
+      this.allowCachedFallback = !this.rejected;
+      this.rejected = false;
     }
     if (!this.forceReread && isCredentialUsable(this.cached)) return this.cached;
     this.reads += 1;
@@ -723,11 +727,14 @@ var CredentialCache = class {
     }
     if (credential === void 0) {
       this.forceReread = false;
-      if (isCredentialUsable(this.cached)) return this.cached;
+      const mayFallBack = this.allowCachedFallback;
+      this.allowCachedFallback = false;
+      if (mayFallBack && isCredentialUsable(this.cached)) return this.cached;
       this.cached = void 0;
       return void 0;
     }
     this.forceReread = false;
+    this.allowCachedFallback = false;
     if (credential.source === "env-pat") {
       if (this.exchangePat === void 0) {
         this.cached = credential;
@@ -747,14 +754,26 @@ var CredentialCache = class {
     return credential;
   }
   /**
-   * Invalidate the cached credential after an upstream sign-in rejection.
+   * Ask for the cached credential to be re-read on the next `resolve`.
    *
-   * The next `resolve` re-reads the app's store, so a re-sign-in is picked up
-   * without a restart. Called from the shim when the upstream answers with a
-   * sign-in failure.
+   * Two callers mean two different things, and they must not share one policy:
+   *
+   *  - **`rejected` (the shim, after the upstream answered with a sign-in
+   *    failure)** — the credential in hand is known bad. The next `resolve`
+   *    must not fall back to it; if the re-read finds nothing the region is
+   *    signed out, and answering with the rejected token only reproduces the
+   *    same failure.
+   *  - **soft (a catalog refresh, which re-reads to notice an account switch)**
+   *    — the credential is presumed fine and we merely want to check for a
+   *    newer one. A re-read that fails (DPAPI helper hiccup, store briefly
+   *    unreadable) must leave the working credential serving, or a transient
+   *    lookup failure turns into a 401 storm.
+   *
+   * @param options.rejected - `true` when the upstream rejected this credential.
    */
-  invalidate() {
+  invalidate({ rejected = false } = {}) {
     this.invalid = true;
+    this.rejected = rejected;
   }
 };
 
@@ -2406,7 +2425,10 @@ var RegionRuntime = class {
       resolveUpstreamKey: (id) => this.upstreamKey(id),
       resolveAlwaysThinking: (id) => this.entryFor(id)?.alwaysThinking === true,
       resolveEnabledIds: () => [],
-      invalidateCredential: () => this.credentials.invalidate(),
+      // The shim calls this only after the upstream rejected the credential
+      // (`sign-in-expired`), so the next resolve must not fall back to it.
+      // Catalog refreshes use the soft form below instead.
+      invalidateCredential: () => this.credentials.invalidate({ rejected: true }),
       logger: this.logger,
       // Lets a request refresh the directory, mirroring what the Pi port does
       // from `auth.apiKey.resolve()`. TTL-gated inside `refreshCatalog`.
