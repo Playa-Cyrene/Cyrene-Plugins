@@ -1931,12 +1931,10 @@ function originIsLoopback(origin) {
     return false;
   }
 }
-var RETRY_AFTER_MAX_SECONDS = 20;
 function retryAfterHeader(error) {
   const seconds = Number(error?.retryAfterSeconds);
   if (!Number.isFinite(seconds) || seconds <= 0) return void 0;
-  const clamped = Math.min(Math.max(Math.ceil(seconds), 1), RETRY_AFTER_MAX_SECONDS);
-  return { "Retry-After": String(clamped) };
+  return { "Retry-After": String(Math.max(Math.ceil(seconds), 1)) };
 }
 var MAX_BODY_BYTES = 20 * 1024 * 1024;
 function readBody(req) {
