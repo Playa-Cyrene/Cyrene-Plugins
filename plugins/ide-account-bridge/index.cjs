@@ -687,6 +687,7 @@ var CredentialCache = class {
     this.exchangePat = exchangePat2;
     this.cached = void 0;
     this.invalid = false;
+    this.forceReread = false;
     this.reads = 0;
     this.exchanges = 0;
   }
@@ -702,16 +703,31 @@ var CredentialCache = class {
   async resolve() {
     if (this.invalid) {
       this.invalid = false;
-      this.cached = void 0;
+      this.forceReread = true;
     }
-    if (isCredentialUsable(this.cached)) return this.cached;
+    if (!this.forceReread && isCredentialUsable(this.cached)) return this.cached;
     this.reads += 1;
-    const fromApp = await this.loadApp();
-    const credential = fromApp ?? await this.loadEnv();
+    let fromApp;
+    try {
+      fromApp = await this.loadApp();
+    } catch {
+      fromApp = void 0;
+    }
+    let credential = fromApp;
     if (credential === void 0) {
+      try {
+        credential = await this.loadEnv();
+      } catch {
+        credential = void 0;
+      }
+    }
+    if (credential === void 0) {
+      this.forceReread = false;
+      if (isCredentialUsable(this.cached)) return this.cached;
       this.cached = void 0;
       return void 0;
     }
+    this.forceReread = false;
     if (credential.source === "env-pat") {
       if (this.exchangePat === void 0) {
         this.cached = credential;
@@ -2627,6 +2643,12 @@ function mergeTraeModelSources(remote, wire) {
     });
   }
   return result;
+}
+function isAgentInternalModel(model) {
+  const id = typeof model?.id === "string" ? model.id.trim().toLowerCase() : "";
+  const name = typeof model?.name === "string" ? model.name.trim().toLowerCase() : "";
+  const looksInternal = (value) => value.startsWith("search_agent_") || value.includes("paygo");
+  return looksInternal(id) || looksInternal(name);
 }
 function applyContextBudgets(catalog, budgets = {}) {
   return catalog.map((model) => ({
@@ -5266,7 +5288,13 @@ var RegionStack = class {
     const merged = mergeTraeModelSources(remoteResult.models, soloResult.models);
     if (merged.length === 0 && soloResult.models.length > 0) {
       failures.push("remote: unavailable; serving the SOLO roster without the remote skeleton");
-      for (const model of soloResult.models) {
+      const publicSoloModels = soloResult.models.filter((model) => !isAgentInternalModel(model));
+      if (publicSoloModels.length < soloResult.models.length) {
+        failures.push(
+          `remote: dropped ${soloResult.models.length - publicSoloModels.length} agent-internal model(s) from the fallback roster`
+        );
+      }
+      for (const model of publicSoloModels) {
         merged.push({
           id: model.id,
           name: model.name,
