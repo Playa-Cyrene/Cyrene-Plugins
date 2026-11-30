@@ -746,6 +746,23 @@ var CredentialCache = class {
       this.cached = void 0;
       return void 0;
     }
+    if (credential.token === this.rejectedToken) {
+      if (credential.source === "env-pat") {
+        this.cached = void 0;
+        return void 0;
+      }
+      let envCredential;
+      try {
+        envCredential = await this.loadEnv();
+      } catch {
+        envCredential = void 0;
+      }
+      if (envCredential === void 0 || envCredential.token === this.rejectedToken) {
+        this.cached = void 0;
+        return void 0;
+      }
+      credential = envCredential;
+    }
     if (credential.source === "env-pat") {
       if (this.exchangePat === void 0) {
         this.cached = credential;
