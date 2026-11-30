@@ -686,30 +686,46 @@ var CredentialCache = class {
     this.loadEnv = loadEnv;
     this.exchangePat = exchangePat2;
     this.cached = void 0;
-    this.invalid = false;
-    this.forceReread = false;
-    this.allowCachedFallback = false;
-    this.rejected = false;
+    this.rejectedToken = void 0;
+    this.pending = void 0;
+    this.needsReread = false;
     this.reads = 0;
     this.exchanges = 0;
   }
   /**
+   * Usable, and not the credential the upstream already refused.
+   *
+   * This one predicate replaces the `allowCachedFallback` / `rejected` pair.
+   * Both invalidation kinds end up here: a soft one leaves `rejectedToken`
+   * alone (so the cached credential stays reusable), a rejection points it at
+   * the cached token (so it does not).
+   */
+  #isReusable(credential) {
+    if (credential === void 0) return false;
+    if (!isCredentialUsable(credential)) return false;
+    return credential.token !== this.rejectedToken;
+  }
+  /**
    * Resolve the credential to use for a request.
    *
-   * A cached value is reused while it is still usable (see
-   * `isCredentialUsable`); otherwise the app store is read, falling back to a
-   * PAT, and a PAT is exchanged once for a job token.
+   * A cached value is reused while it is still usable and not refused; otherwise
+   * the app store is read, falling back to a PAT, and a PAT is exchanged once
+   * for a job token.
    *
-   * @returns the credential, or `undefined` when this machine has no sign-in.
+   * @returns the credential, or `undefined` when this machine has no usable sign-in.
    */
   async resolve() {
-    if (this.invalid) {
-      this.invalid = false;
-      this.forceReread = true;
-      this.allowCachedFallback = !this.rejected;
-      this.rejected = false;
-    }
-    if (!this.forceReread && isCredentialUsable(this.cached)) return this.cached;
+    if (this.pending !== void 0) return this.pending;
+    const flight = this.#resolve().finally(() => {
+      if (this.pending === flight) this.pending = void 0;
+    });
+    this.pending = flight;
+    return flight;
+  }
+  async #resolve() {
+    const reread = this.needsReread;
+    this.needsReread = false;
+    if (!reread && this.#isReusable(this.cached)) return this.cached;
     this.reads += 1;
     let fromApp;
     try {
@@ -726,15 +742,10 @@ var CredentialCache = class {
       }
     }
     if (credential === void 0) {
-      this.forceReread = false;
-      const mayFallBack = this.allowCachedFallback;
-      this.allowCachedFallback = false;
-      if (mayFallBack && isCredentialUsable(this.cached)) return this.cached;
+      if (this.#isReusable(this.cached)) return this.cached;
       this.cached = void 0;
       return void 0;
     }
-    this.forceReread = false;
-    this.allowCachedFallback = false;
     if (credential.source === "env-pat") {
       if (this.exchangePat === void 0) {
         this.cached = credential;
@@ -759,21 +770,25 @@ var CredentialCache = class {
    * Two callers mean two different things, and they must not share one policy:
    *
    *  - **`rejected` (the shim, after the upstream answered with a sign-in
-   *    failure)** — the credential in hand is known bad. The next `resolve`
-   *    must not fall back to it; if the re-read finds nothing the region is
-   *    signed out, and answering with the rejected token only reproduces the
-   *    same failure.
+   *    failure)** — the credential in hand is known bad. Point `rejectedToken`
+   *    at it so nothing can fall back to it.
    *  - **soft (a catalog refresh, which re-reads to notice an account switch)**
    *    — the credential is presumed fine and we merely want to check for a
    *    newer one. A re-read that fails (DPAPI helper hiccup, store briefly
    *    unreadable) must leave the working credential serving, or a transient
    *    lookup failure turns into a 401 storm.
    *
+   * The two are independent because the rejection is a value, not a flag: a
+   * soft invalidation cannot overwrite it, and it cannot be consumed by an
+   * unrelated resolve.
+   *
    * @param options.rejected - `true` when the upstream rejected this credential.
    */
   invalidate({ rejected = false } = {}) {
-    this.invalid = true;
-    this.rejected = rejected;
+    this.needsReread = true;
+    if (rejected && this.cached !== void 0) {
+      this.rejectedToken = this.cached.token;
+    }
   }
 };
 
