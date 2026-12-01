@@ -799,13 +799,25 @@ var CredentialCache = class {
    * soft invalidation cannot overwrite it, and it cannot be consumed by an
    * unrelated resolve.
    *
+   * `token` must name the credential the failed request actually used. A
+   * request can outlive an account switch: account A's turn is still in the
+   * air while a catalog refresh has already cached account B. Without the
+   * argument, A's late `sign-in-expired` would mark whatever is cached *now* —
+   * B — as refused, and the valid account would be signed out until its token
+   * changed. So the mark is applied only when the named token is the cached
+   * one.
+   *
    * @param options.rejected - `true` when the upstream rejected this credential.
+   * @param options.token - the token that request used; required to mark a rejection.
    */
-  invalidate({ rejected = false } = {}) {
+  invalidate({ rejected = false, token } = {}) {
     this.needsReread = true;
-    if (rejected && this.cached !== void 0) {
-      this.rejectedToken = this.cached.token;
+    if (!rejected) return;
+    if (typeof token === "string" && token !== "") {
+      this.rejectedToken = token;
+      return;
     }
+    if (this.cached !== void 0) this.rejectedToken = this.cached.token;
   }
 };
 
@@ -2204,7 +2216,7 @@ function createQoderShim(options) {
       logger?.warn?.(`dsh-connect-qoder: ${region.displayName} upstream failed`, error);
       const signInStale = isStaleCredentialError(error);
       if (signInStale) {
-        invalidateCredential?.();
+        invalidateCredential?.(credential.token);
       }
       if (error?.retryable === true) {
         writeError(res, 503, "rate_limit", String(error?.message ?? error), retryAfterHeader(error));
@@ -2288,7 +2300,7 @@ function createQoderShim(options) {
       const kind = retryable ? "rate_limit" : "upstream_error";
       const message = String(error?.message ?? error);
       if (isStaleCredentialError(error)) {
-        invalidateCredential?.();
+        invalidateCredential?.(credential.token);
       }
       if (retryable) {
         logger?.warn?.(
@@ -2458,9 +2470,10 @@ var RegionRuntime = class {
       resolveAlwaysThinking: (id) => this.entryFor(id)?.alwaysThinking === true,
       resolveEnabledIds: () => [],
       // The shim calls this only after the upstream rejected the credential
-      // (`sign-in-expired`), so the next resolve must not fall back to it.
+      // (`sign-in-expired`), passing the token that request actually used — which
+      // may no longer be the cached one if the account was switched mid-flight.
       // Catalog refreshes use the soft form below instead.
-      invalidateCredential: () => this.credentials.invalidate({ rejected: true }),
+      invalidateCredential: (token) => this.credentials.invalidate({ rejected: true, token }),
       logger: this.logger,
       // Lets a request refresh the directory, mirroring what the Pi port does
       // from `auth.apiKey.resolve()`. TTL-gated inside `refreshCatalog`.
