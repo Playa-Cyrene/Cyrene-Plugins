@@ -84,6 +84,7 @@ mv index.js index.cjs
 ## 四、审核关注点
 
 贡献者可以使用本仓库配置的Codex review辅助代码审查和安全审查
+
 但是如果我们认为贡献者只依赖本仓库的Codex review而没有自己的review、或是短时间内消耗过多审查额度，我们会在comment中反馈。此时贡献者可以暂时关闭相关pr、转为draft、或在提交前自己review。否则，我们可能会关闭相应pr
 
 另外，以下任何一条不过，PR 会被直接退回：
