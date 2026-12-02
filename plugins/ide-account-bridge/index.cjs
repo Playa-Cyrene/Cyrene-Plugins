@@ -769,7 +769,13 @@ var CredentialCache = class {
         return credential;
       }
       this.exchanges += 1;
-      const exchanged = await this.exchangePat(credential);
+      let exchanged;
+      try {
+        exchanged = await this.exchangePat(credential);
+      } catch (error) {
+        if (this.#isReusable(this.cached)) return this.cached;
+        throw error;
+      }
       this.cached = {
         ...credential,
         token: exchanged.token,
