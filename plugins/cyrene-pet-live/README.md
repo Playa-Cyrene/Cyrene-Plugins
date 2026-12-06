@@ -28,7 +28,7 @@ PIXI 实时渲染：会眨眼、会轻轻呼吸、会跟着鼠标看过来；点
 
 两种方式，任选一种：
 
-1. **导入 zip**：在 Cyrene 聊天窗口的「插件」面板点导入，选 `cyrene-pet-live-0.2.0.zip`；
+1. **导入 zip**：在 Cyrene 聊天窗口的「插件」面板点导入，选 `cyrene-pet-live-0.6.2.zip`；
    导入后默认停用，手动启用。
 2. **开发拷贝**：把本目录整个复制到
    `%APPDATA%\live2d-cyrene\plugins\cyrene-pet-live\`，重启后在插件面板启用。

@@ -134,8 +134,10 @@ function loadConfig(ctx) {
     saved = null;
   }
   const next = { ...DEFAULT_CONFIG, ...(saved && typeof saved === "object" ? saved : {}) };
-  next.width = clampNumber(next.width, 200, 2000, DEFAULT_CONFIG.width);
-  next.height = clampNumber(next.height, 220, 2000, DEFAULT_CONFIG.height);
+  // 下限要和 fitToScreen / 设置界面一致：35% 大约是 161×203，
+  // 这里若卡 200×220，用户存下的合法小尺寸重启后会被悄悄放大。
+  next.width = clampNumber(next.width, 160, 2000, DEFAULT_CONFIG.width);
+  next.height = clampNumber(next.height, 180, 2000, DEFAULT_CONFIG.height);
   next.personRatio = clampNumber(next.personRatio, 0.3, 1, DEFAULT_CONFIG.personRatio);
   next.modelZoom = clampNumber(next.modelZoom, 0.3, 2.5, DEFAULT_CONFIG.modelZoom);
   next.clickThrough = !!next.clickThrough;
@@ -284,7 +286,8 @@ async function ensureWindow({ show = true } = {}) {
 
     if (currentCtx && currentCtx.signal && currentCtx.signal.aborted) return null;
 
-    const area = screen.getPrimaryDisplay().workArea;
+    // 首次创建还没有窗口，按鼠标所在屏算出初始右下角
+    const area = workArea(screen.getCursorScreenPoint());
     const width = Math.round(cfg.width);
     const height = Math.round(cfg.height);
     // 注意：Number(null) === 0，不能用 isFinite(Number(x)) 判断「有没有存过位置」
@@ -389,10 +392,23 @@ async function ensureWindow({ show = true } = {}) {
 
 /* ------------------------------------------------------------ 尺寸 */
 
-/** 当前主屏可用区域，算窗口上限用。 */
-function workArea() {
+/**
+ * 取一块屏幕的可用区域。
+ *
+ * 传 point（鼠标位置）就按那块屏算；不传时优先跟桌宠窗口，
+ * 窗口还没起来才看鼠标在哪；最后才回主屏。
+ * 多显示器下不能写死 getPrimaryDisplay，否则副屏上的桌宠会被搬回主屏。
+ */
+function workArea(point) {
   try {
-    return electron().screen.getPrimaryDisplay().workArea;
+    const screen = electron().screen;
+    if (point && Number.isFinite(Number(point.x)) && Number.isFinite(Number(point.y))) {
+      return screen.getDisplayNearestPoint({ x: Number(point.x), y: Number(point.y) }).workArea;
+    }
+    if (win && !win.isDestroyed()) {
+      return screen.getDisplayMatching(win.getBounds()).workArea;
+    }
+    return screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   } catch {
     return { x: 0, y: 0, width: 1920, height: 1080 };
   }
@@ -1425,7 +1441,8 @@ async function ensureMiniPanel(at) {
 function positionMiniPanel(at) {
   if (!miniPanel || miniPanel.isDestroyed()) return;
   try {
-    const area = workArea();
+    // 按鼠标所在那块屏夹取，副屏上右键也能正常弹在鼠标边
+    const area = workArea(at);
     const mx = at && Number.isFinite(Number(at.x)) ? Number(at.x) : area.x + area.width / 2;
     const my = at && Number.isFinite(Number(at.y)) ? Number(at.y) : area.y + area.height / 2;
 
@@ -1819,7 +1836,8 @@ function buildTools() {
           const w = await ensureWindow();
           if (!w) return "窗口没起得来。";
           try {
-            const area = electron().screen.getPrimaryDisplay().workArea;
+            // 窗口可能被拖到副屏，按它当前所在的屏放回右下角
+            const area = workArea();
             const x = Math.round(area.x + area.width - cfg.width - 24);
             const y = Math.round(area.y + area.height - cfg.height - 8);
             win.setPosition(x, y);
