@@ -39,6 +39,35 @@ function logAccess(line) {
   }
 }
 
+/**
+ * 兜住 handler 里任何没预料到的异常。
+ *
+ * http.createServer 的回调是 async 的，里面一旦抛错就变成 unhandled rejection，
+ * Node 默认按未捕获异常处理，直接终止进程。插件与 Cyrene 同进程，
+ * 等于一条畸形请求就能把宿主带走，所以这里必须自己接住。
+ */
+function guard(handler) {
+  return async (req, res) => {
+    try {
+      await handler(req, res);
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      // 日志里不留换行，免得畸形 URL 把日志行拆开
+      logAccess(`error ${req.method} ${String(req.url || "").replace(/[\r\n]/g, "")} ${msg}`);
+      try {
+        if (res.headersSent) {
+          res.end();
+        } else {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("500 internal error");
+        }
+      } catch {
+        /* 连接已经断了，忽略 */
+      }
+    }
+  };
+}
+
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -61,9 +90,18 @@ const MIME = {
   ".flac": "audio/flac",
 };
 
-/** 把 URL 路径安全地拼到某个根目录下，挡住 ../ 穿越。 */
+/**
+ * 把 URL 路径安全地拼到某个根目录下，挡住 ../ 穿越。
+ * 非法百分号转义（GET /%）会让 decodeURIComponent 抛 URIError，
+ * 这里当成「路径不合法」返回 null，交给调用方回 403，不要让异常冒到 handler 外面。
+ */
 function safeJoin(baseDir, relPath) {
-  const decoded = decodeURIComponent(relPath || "/");
+  let decoded;
+  try {
+    decoded = decodeURIComponent(relPath || "/");
+  } catch {
+    return null;
+  }
   const target = path.normalize(path.join(baseDir, decoded));
   const base = path.normalize(baseDir + path.sep);
   if (target !== path.normalize(baseDir) && !target.startsWith(base)) return null;
@@ -224,7 +262,7 @@ function createServer(options = {}) {
     });
   }
 
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer(guard(async (req, res) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
     const pathname = url.pathname;
 
@@ -510,7 +548,7 @@ function createServer(options = {}) {
     }
 
     serveFile(req, res, target);
-  });
+  }));
 
   return Object.assign(api, {
     server,
