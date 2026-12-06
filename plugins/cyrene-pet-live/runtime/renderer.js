@@ -166,14 +166,19 @@ function appendChat(text) {
   mark("chat", { length: body.length });
 }
 
-function clearChat() {
-  if (chatListEl) chatListEl.innerHTML = "";
+/** 立刻收起聊天窗并清掉收起定时器（关掉开关、清空时都用它）。 */
+function hideChatWindow() {
   if (chatEl) chatEl.classList.remove("show");
   document.body.classList.remove("chat-open");
   if (chatTimer) {
     clearTimeout(chatTimer);
     chatTimer = 0;
   }
+}
+
+function clearChat() {
+  if (chatListEl) chatListEl.innerHTML = "";
+  hideChatWindow();
 }
 
 /* ------------------------------------------------------------ 语音 */
@@ -467,7 +472,14 @@ function applyConfig(payload) {
   if (Number.isFinite(nextW) && nextW >= 160) layoutWidth = nextW;
   if (Number.isFinite(nextH) && nextH >= 180) layoutHeight = nextH;
 
-  if (payload.chatEnabled != null) chatEnabled = payload.chatEnabled !== false;
+  if (payload.chatEnabled != null) {
+    const nextChat = payload.chatEnabled !== false;
+    // 正显示时把开关关掉：立刻收起并清掉旧定时器。
+    // 只改标志的话，「长留」定下的窗口和人物缩小状态还会挂几分钟，
+    // 这期间新消息又走气泡，两个就叠在一起了。
+    if (!nextChat) hideChatWindow();
+    chatEnabled = nextChat;
+  }
   if (payload.chatHoldSec != null) chatHoldSec = clampNum(payload.chatHoldSec, 4, 600, chatHoldSec);
   if (payload.chatMaxMessages != null) chatMaxMessages = clampNum(payload.chatMaxMessages, 1, 20, chatMaxMessages);
 

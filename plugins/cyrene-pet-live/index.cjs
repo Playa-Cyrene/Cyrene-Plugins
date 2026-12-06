@@ -743,19 +743,23 @@ async function rebuildWindow() {
   return created;
 }
 
-/** 把最新配置推给桌宠窗口和设置面板。 */
-function broadcastConfig() {
+/** 推给面板的那一份配置：读屏字段用归一化名字，和设置界面画的一致。 */
+function configPayload() {
   // 设置面板画的是归一化字段（enabled / intervalSec / notify / evaluate），
   // 直接发 cfg 会把「读屏开着」显示成关，下一次点击还会反过来。
-  // 所以这里连同 watchSummary() 的归一化结果一起发。
   const watch = watchSummary();
-  const payload = {
+  return {
     ...cfg,
     enabled: watch.enabled,
     intervalSec: watch.intervalSec,
     notify: watch.notify,
     evaluate: watch.evaluate,
   };
+}
+
+/** 把最新配置推给桌宠窗口、设置面板和右键快捷面板。 */
+function broadcastConfig() {
+  const payload = configPayload();
   if (isAlive()) {
     try {
       win.webContents.send(ch("config"), payload);
@@ -766,6 +770,15 @@ function broadcastConfig() {
   if (panel && !panel.isDestroyed()) {
     try {
       panel.webContents.send(ch("config-changed"), payload);
+    } catch {
+      /* 忽略 */
+    }
+  }
+  // 快捷面板是靠失焦 hide() 收起来的，窗口和 webContents 都还活着；
+  // 它自己监听着 config-changed，这边漏发的话下次右键打开还是旧开关和旧滑块。
+  if (miniPanel && !miniPanel.isDestroyed()) {
+    try {
+      miniPanel.webContents.send(ch("config-changed"), payload);
     } catch {
       /* 忽略 */
     }
@@ -1425,6 +1438,8 @@ async function ensureMiniPanel(at) {
     try {
       miniPanel.show();
       miniPanel.focus();
+      // 隐藏期间可能错过了广播，打开时补一次，别让它画旧值
+      miniPanel.webContents.send(ch("config-changed"), configPayload());
     } catch {
       /* 忽略 */
     }
