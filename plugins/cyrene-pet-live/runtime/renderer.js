@@ -68,6 +68,18 @@ let baseY = 0;
 let talkTimer = 0;
 let hintTimer = 0;
 
+/**
+ * 模型解码完成前，宿主推来的 say / play 先排在这里。
+ *
+ * 主进程建好 BrowserWindow 就认为窗口是活的，工具会立刻返回
+ * 「已经显示 / 演了一下」；而 Live2DModel.from() 在慢机器上解码
+ * 4096×4096 贴图可能远超固定延时。监听器必须一开始就挂上，
+ * 不能让这段时间的指令掉在地上。
+ */
+let modelReady = false;
+const pendingCommands = [];
+const PENDING_COMMANDS_MAX = 24;
+
 /* ---- 聊天窗 / 语音的运行态，等宿主推配置过来再更新 ---- */
 let chatEnabled = true;
 let chatHoldSec = 24;
@@ -150,7 +162,8 @@ function appendChat(text) {
 
   chatListEl.scrollTop = chatListEl.scrollHeight;
   showChatWindow();
-  mark("chat", body.slice(0, 40));
+  // 只记长度，不把对话正文写进 pet.log
+  mark("chat", { length: body.length });
 }
 
 function clearChat() {
@@ -415,6 +428,90 @@ function bindInput() {
 
 /* ------------------------------------------------------------ 启动 */
 
+/** 模型好了就直接做；没好就先记下来，等 flushPendingCommands 回放。 */
+function runOrQueue(fn) {
+  if (modelReady) {
+    fn();
+    return;
+  }
+  if (pendingCommands.length >= PENDING_COMMANDS_MAX) pendingCommands.shift();
+  pendingCommands.push(fn);
+}
+
+/** 模型 ready（或确定起不来）后，把这段窗口期攒下的指令按顺序执行一遍。 */
+function flushPendingCommands() {
+  modelReady = true;
+  while (pendingCommands.length) {
+    const fn = pendingCommands.shift();
+    try {
+      fn();
+    } catch (e) {
+      PET.log("待执行指令失败", String(e && e.message ? e.message : e));
+    }
+  }
+}
+
+/** 宿主改了配置：尺寸 / 聊天窗 / 语音都从这里同步。不依赖模型，随时可应用。 */
+function applyConfig(payload) {
+  if (!payload) return;
+
+  const nextRatio = Number(payload.personRatio);
+  const nextZoom = Number(payload.modelZoom);
+  if (Number.isFinite(nextRatio) && nextRatio > 0.1 && nextRatio <= 1) personRatio = nextRatio;
+  if (Number.isFinite(nextZoom) && nextZoom > 0.1 && nextZoom <= 3) modelZoom = nextZoom;
+
+  // 窗口尺寸只在这个时候更新——用户主动调大小。
+  // 拖动时窗口哪怕被系统推了 1~2px，也不会再改变模型的缩放。
+  const nextW = Number(payload.width);
+  const nextH = Number(payload.height);
+  if (Number.isFinite(nextW) && nextW >= 160) layoutWidth = nextW;
+  if (Number.isFinite(nextH) && nextH >= 180) layoutHeight = nextH;
+
+  if (payload.chatEnabled != null) chatEnabled = payload.chatEnabled !== false;
+  if (payload.chatHoldSec != null) chatHoldSec = clampNum(payload.chatHoldSec, 4, 600, chatHoldSec);
+  if (payload.chatMaxMessages != null) chatMaxMessages = clampNum(payload.chatMaxMessages, 1, 20, chatMaxMessages);
+
+  if (payload.voiceEnabled != null) voiceEnabled = !!payload.voiceEnabled;
+  if (payload.voiceRate != null) voiceRate = clampNum(payload.voiceRate, 0.5, 2, 1);
+  if (payload.voiceVolume != null) voiceVolume = clampNum(payload.voiceVolume, 0, 1, 1);
+  if (payload.voicePitch != null) voicePitch = clampNum(payload.voicePitch, 0.5, 2, 1);
+  if (payload.voiceName != null) voiceName = String(payload.voiceName || "");
+
+  layout();
+  mark("config-applied", {
+    ratio: personRatio,
+    zoom: modelZoom,
+    width: layoutWidth,
+    height: layoutHeight,
+    chat: chatEnabled,
+    voice: voiceEnabled,
+  });
+}
+
+/**
+ * 一开始就挂上宿主的 IPC 监听。
+ *
+ * 这些必须在 boot() 的任何 await / return 之前完成：窗口在 Live2D
+ * 解码前就已经是 alive 状态，晚注册就会丢指令。
+ */
+function bindHostMessages() {
+  PET.onSay((payload) => runOrQueue(() => say(payload)));
+  PET.onPlay((payload) => runOrQueue(() => play((payload && payload.name) || "random")));
+  PET.onClickThrough(() => {
+    document.body.style.cursor = "default";
+  });
+
+  // 聊天窗的显示/清空指令
+  PET.onChat((payload) => {
+    const action = payload && payload.action;
+    if (action === "clear") clearChat();
+    else showChatWindow();
+  });
+
+  // 宿主改了配置
+  PET.onConfig((payload) => applyConfig(payload));
+}
+
 async function boot() {
   mark("boot-start", {
     pixi: typeof PIXI,
@@ -429,14 +526,18 @@ async function boot() {
 
   if (typeof PIXI === "undefined") {
     hint("PIXI 没加载起来，检查 assets/vendor 里的三个 js", true);
+    // 模型没有也能显示气泡：把排队的指令放出去，别让调用方白等
+    flushPendingCommands();
     return;
   }
   if (!PIXI.live2d || !PIXI.live2d.Live2DModel) {
     hint("Live2D 运行库没注册成功，检查 cubism4.min.js 与 live2dcubismcore.min.js 的加载顺序", true);
+    flushPendingCommands();
     return;
   }
   if (typeof Live2DCubismCore === "undefined") {
     hint("Cubism Core 没加载，模型解析不了", true);
+    flushPendingCommands();
     return;
   }
 
@@ -466,6 +567,7 @@ async function boot() {
   } catch (e) {
     hint("模型没读出来：" + (e && e.message ? e.message : String(e)), true);
     mark("model-error", String(e && e.stack ? e.stack : e).slice(0, 400));
+    flushPendingCommands();
     return;
   }
 
@@ -494,56 +596,8 @@ async function boot() {
 
   PET.log("模型就绪", Math.round(model.width), "x", Math.round(model.height));
 
-  // 宿主推来的话与动作
-  PET.onSay(say);
-  PET.onPlay((payload) => play((payload && payload.name) || "random"));
-  PET.onClickThrough(() => {
-    document.body.style.cursor = "default";
-  });
-
-  // 聊天窗的显示/清空指令
-  PET.onChat((payload) => {
-    const action = payload && payload.action;
-    if (action === "clear") clearChat();
-    else showChatWindow();
-  });
-
-  // 宿主改了配置：尺寸 / 聊天窗 / 语音都从这里同步
-  PET.onConfig((payload) => {
-    if (!payload) return;
-
-    const nextRatio = Number(payload.personRatio);
-    const nextZoom = Number(payload.modelZoom);
-    if (Number.isFinite(nextRatio) && nextRatio > 0.1 && nextRatio <= 1) personRatio = nextRatio;
-    if (Number.isFinite(nextZoom) && nextZoom > 0.1 && nextZoom <= 3) modelZoom = nextZoom;
-
-    // 窗口尺寸只在这个时候更新——用户主动调大小。
-    // 拖动时窗口哪怕被系统推了 1~2px，也不会再改变模型的缩放。
-    const nextW = Number(payload.width);
-    const nextH = Number(payload.height);
-    if (Number.isFinite(nextW) && nextW >= 160) layoutWidth = nextW;
-    if (Number.isFinite(nextH) && nextH >= 180) layoutHeight = nextH;
-
-    if (payload.chatEnabled != null) chatEnabled = payload.chatEnabled !== false;
-    if (payload.chatHoldSec != null) chatHoldSec = clampNum(payload.chatHoldSec, 4, 600, chatHoldSec);
-    if (payload.chatMaxMessages != null) chatMaxMessages = clampNum(payload.chatMaxMessages, 1, 20, chatMaxMessages);
-
-    if (payload.voiceEnabled != null) voiceEnabled = !!payload.voiceEnabled;
-    if (payload.voiceRate != null) voiceRate = clampNum(payload.voiceRate, 0.5, 2, 1);
-    if (payload.voiceVolume != null) voiceVolume = clampNum(payload.voiceVolume, 0, 1, 1);
-    if (payload.voicePitch != null) voicePitch = clampNum(payload.voicePitch, 0.5, 2, 1);
-    if (payload.voiceName != null) voiceName = String(payload.voiceName || "");
-
-    layout();
-    mark("config-applied", {
-      ratio: personRatio,
-      zoom: modelZoom,
-      width: layoutWidth,
-      height: layoutHeight,
-      chat: chatEnabled,
-      voice: voiceEnabled,
-    });
-  });
+  // 监听器在 bindHostMessages() 里早就挂上了；这里把窗口期攒的指令放出来
+  flushPendingCommands();
 
   // 告诉宿主「我准备好了」，请它把当前配置推一遍
   try {
@@ -559,8 +613,12 @@ async function boot() {
   });
 }
 
+// 监听器必须早于 boot()：窗口在模型解码前就已经能收到主进程的消息
+bindHostMessages();
 bindInput();
 boot().catch((e) => {
   hint("启动失败：" + (e && e.message ? e.message : String(e)), true);
   PET.log("boot 失败", String(e && e.stack ? e.stack : e));
+  // boot 中途抛错时也要把排队的指令放出去，否则调用方会一直等到超时
+  flushPendingCommands();
 });

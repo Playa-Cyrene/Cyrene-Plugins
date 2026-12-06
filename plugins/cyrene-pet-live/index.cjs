@@ -108,6 +108,9 @@ function electron() {
   return require("electron");
 }
 
+/** pet.log 的上限：超过就只留最近一半，避免长期开着把磁盘写满 */
+const LOG_MAX_BYTES = 1024 * 1024;
+
 function log(...args) {
   const line = `[${new Date().toISOString()}] v${PLUGIN_VERSION} ${args
     .map((a) => (typeof a === "string" ? a : safeJson(a)))
@@ -118,7 +121,16 @@ function log(...args) {
     /* 忽略 */
   }
   try {
-    fs.appendFileSync(path.join(dataDir(), "pet.log"), line + "\n", "utf8");
+    const file = path.join(dataDir(), "pet.log");
+    try {
+      if (fs.statSync(file).size > LOG_MAX_BYTES) {
+        const raw = fs.readFileSync(file, "utf8");
+        fs.writeFileSync(file, raw.slice(-Math.floor(LOG_MAX_BYTES / 2)), "utf8");
+      }
+    } catch {
+      /* 文件还不存在，交给下面的 append 新建 */
+    }
+    fs.appendFileSync(file, line + "\n", "utf8");
   } catch {
     /* 日志写不下就算了 */
   }
@@ -288,13 +300,25 @@ async function ensureWindow({ show = true } = {}) {
 
     // 首次创建还没有窗口，按鼠标所在屏算出初始右下角
     const area = workArea(screen.getCursorScreenPoint());
-    const width = Math.round(cfg.width);
-    const height = Math.round(cfg.height);
+    const rawWidth = Math.round(cfg.width);
+    const rawHeight = Math.round(cfg.height);
     // 注意：Number(null) === 0，不能用 isFinite(Number(x)) 判断「有没有存过位置」
     const hasX = cfg.x !== null && cfg.x !== undefined && Number.isFinite(Number(cfg.x));
     const hasY = cfg.y !== null && cfg.y !== undefined && Number.isFinite(Number(cfg.y));
-    const x = hasX ? Math.round(Number(cfg.x)) : Math.round(area.x + area.width - width - 24);
-    const y = hasY ? Math.round(Number(cfg.y)) : Math.round(area.y + area.height - height - 8);
+    const wantX = hasX ? Math.round(Number(cfg.x)) : Math.round(area.x + area.width - rawWidth - 24);
+    const wantY = hasY ? Math.round(Number(cfg.y)) : Math.round(area.y + area.height - rawHeight - 8);
+
+    // 存下来的位置可能属于一块已经拔掉的副屏；尺寸也可能超过当前工作区。
+    // 先夹回真实存在的显示器，再拿这个边界去建窗口。
+    const bounds = clampWindowBounds(wantX, wantY, rawWidth, rawHeight);
+    const { x, y, width, height } = bounds;
+
+    if (width !== rawWidth || height !== rawHeight) {
+      saveConfig({ width, height });
+      log("保存的窗口尺寸超出当前屏幕，已收缩", `${rawWidth}×${rawHeight}`, "→", `${width}×${height}`);
+    } else if (x !== wantX || y !== wantY) {
+      log("保存的窗口位置不在当前显示器内，已校正", `${wantX},${wantY}`, "→", `${x},${y}`);
+    }
 
     const created = new BrowserWindow({
       width,
@@ -415,8 +439,7 @@ function workArea(point) {
 }
 
 /** 尺寸收进屏幕装得下的范围；超限时等比收，保持窗口比例。 */
-function fitToScreen(width, height) {
-  const area = workArea();
+function fitToScreen(width, height, area = workArea()) {
   const maxW = Math.round(area.width * 0.95);
   const maxH = Math.round(area.height * 0.95);
 
@@ -428,6 +451,49 @@ function fitToScreen(width, height) {
   return {
     width: Math.max(160, Math.round(w * k)),
     height: Math.max(180, Math.round(h * k)),
+  };
+}
+
+/**
+ * 把保存的窗口位置和尺寸夹回当前真实存在的显示器。
+ *
+ * 用户可能把桌宠拖到副屏，下次启用时副屏已经拔掉；也可能换了更小的工作区。
+ * 只检查 x / y 是数字是不够的 —— 那块坐标已经不存在时，Electron 照样会
+ * 在屏幕外建窗口，用户只会看到「插件已启用」却找不到桌宠。
+ *
+ * 规则：优先找和保存矩形重叠面积最大的显示器；一点交集都没有时，
+ * 用鼠标所在的那块屏。尺寸再按这块屏缩一次，位置夹在 workArea 内。
+ */
+function clampWindowBounds(x, y, width, height) {
+  let target = null;
+  try {
+    const screen = electron().screen;
+    const all = screen.getAllDisplays();
+    let bestArea = 0;
+    for (const d of all) {
+      const a = d.workArea;
+      const overlapW = Math.min(x + width, a.x + a.width) - Math.max(x, a.x);
+      const overlapH = Math.min(y + height, a.y + a.height) - Math.max(y, a.y);
+      const overlap = Math.max(0, overlapW) * Math.max(0, overlapH);
+      if (overlap > bestArea) {
+        bestArea = overlap;
+        target = d;
+      }
+    }
+    if (!target) target = screen.getDisplayNearestPoint({ x, y });
+    if (!target && all.length) target = all[0];
+  } catch {
+    target = null;
+  }
+
+  const area = target && target.workArea ? target.workArea : workArea({ x, y });
+  const fitted = fitToScreen(width, height, area);
+
+  return {
+    width: fitted.width,
+    height: fitted.height,
+    x: Math.round(clampNumber(x, area.x, Math.max(area.x, area.x + area.width - fitted.width), area.x)),
+    y: Math.round(clampNumber(y, area.y, Math.max(area.y, area.y + area.height - fitted.height), area.y)),
   };
 }
 
@@ -1624,7 +1690,7 @@ function buildTools() {
       name: "调整桌面桌宠的模型大小",
       description:
         "调整桌面 Live2D 桌宠的大小。用户说「桌宠大一点 / 小一点」「把她调大」「模型太大挡住我了」「桌宠缩到 0.6 倍」时使用。scale 是整体大小倍数（0.35–3，1 = 默认），窗口和模型一起变；zoom 只缩放模型本体（0.3–2.5，1 = 自适应铺满，>1 会略微裁边）；也可以直接给 width / height 指定窗口像素尺寸。不带参数调用时返回当前大小。",
-      risk: "safe",
+      risk: "write",
       effectKind: "write",
       inputSchema: {
         type: "object",
@@ -1729,7 +1795,7 @@ function buildTools() {
       name: "控制桌宠的语音与聊天窗口",
       description:
         "开关桌面桌宠的朗读语音、调语速音量音色，以及控制头顶聊天窗口。不带参数时返回当前状态。用户说「让她说话有声音」「把语音关掉」「说慢一点」「换成男声/女声」「把聊天窗关掉」「只弹气泡」时使用。enabled 语音开关；rate 语速 0.5–2；volume 音量 0–1；pitch 音调 0.5–2；voiceName 指定音色名（留空自动）；chatEnabled 聊天窗开关；test 为 true 时试听一句。",
-      risk: "safe",
+      risk: "write",
       effectKind: "write",
       inputSchema: {
         type: "object",
@@ -1798,7 +1864,7 @@ function buildTools() {
       name: "控制桌面桌宠窗口",
       description:
         "显示、隐藏、复位桌宠窗口，或切换鼠标穿透。用户说「把桌宠叫出来」「先把她藏起来」「让她别挡鼠标」「把桌宠放回右下角」时使用。action：show / hide / reset / click-through-on / click-through-off。",
-      risk: "safe",
+      risk: "write",
       effectKind: "write",
       inputSchema: {
         type: "object",
