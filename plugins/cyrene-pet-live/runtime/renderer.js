@@ -1,0 +1,566 @@
+/**
+ * 昔涟 · 桌宠渲染层（Cyrene 版）
+ *
+ * 把 Cubism 3 的昔涟模型塞进一个透明 PIXI 画布：
+ *   · 自动眨眼、轻微呼吸浮动、跟着鼠标看过来
+ *   · 点一下会随机演一个小动作 + 配一句她自己的话
+ *   · 按住拖动能把整只挪走（拖动超过 5px 就不算点击）
+ *   · 头顶气泡承接插件推来的话
+ */
+"use strict";
+
+const MODEL_URL = "../assets/models/cyrene/Cyrene.model3.json";
+const PET = window.cyrenePet || {
+  personRatio: 0.98,
+  onSay() {},
+  onPlay() {},
+  onClickThrough() {},
+  onConfig() {},
+  onChat() {},
+  ready() {},
+  dragStart() {},
+  dragMove() {},
+  dragEnd() {},
+  log() {},
+};
+
+/* ---- 自报状态：宿主可通过 executeJavaScript 直接读，不依赖 preload ---- */
+window.__cyreneState = { phase: "boot", steps: [], errors: [] };
+
+function mark(step, extra) {
+  try {
+    window.__cyreneState.phase = step;
+    window.__cyreneState.steps.push(extra !== undefined ? step + ":" + JSON.stringify(extra) : step);
+    if (window.__cyreneState.steps.length > 40) window.__cyreneState.steps.shift();
+  } catch {
+    /* 忽略 */
+  }
+  try {
+    PET.log(step, extra !== undefined ? extra : "");
+  } catch {
+    /* 忽略 */
+  }
+}
+
+window.addEventListener("error", (e) => {
+  const msg = (e && e.message) || "unknown error";
+  window.__cyreneState.errors.push(
+    String(msg) + " @@" + (e && e.filename ? e.filename.split("/").pop() : "?") + ":" + (e && e.lineno),
+  );
+  mark("window.error", String(msg));
+});
+
+window.addEventListener("unhandledrejection", (e) => {
+  const msg = (e && e.reason && (e.reason.message || String(e.reason))) || "rejection";
+  window.__cyreneState.errors.push("rejection: " + msg);
+  mark("unhandledrejection", String(msg));
+});
+
+const stageEl = document.getElementById("stage");
+const bubbleEl = document.getElementById("bubble");
+const chatEl = document.getElementById("chat");
+const chatListEl = document.getElementById("chatList");
+const hintEl = document.getElementById("hint");
+
+let app = null;
+let model = null;
+let baseY = 0;
+let talkTimer = 0;
+let hintTimer = 0;
+
+/* ---- 聊天窗 / 语音的运行态，等宿主推配置过来再更新 ---- */
+let chatEnabled = true;
+let chatHoldSec = 24;
+let chatMaxMessages = 8;
+let chatTimer = 0;
+
+let voiceEnabled = false;
+let voiceRate = 1;
+let voiceVolume = 1;
+let voicePitch = 1;
+let voiceName = "";
+let voices = [];
+
+function clampNum(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+/* ------------------------------------------------------------ 提示 */
+
+function hint(text, isError = false) {
+  if (!hintEl) return;
+  hintEl.textContent = text;
+  hintEl.classList.add("show");
+  hintEl.classList.toggle("err", !!isError);
+  clearTimeout(hintTimer);
+  if (!isError) hintTimer = setTimeout(() => hintEl.classList.remove("show"), 2600);
+  mark(isError ? "hint-error" : "hint", text);
+}
+
+function hideHint() {
+  if (hintEl) hintEl.classList.remove("show");
+  clearTimeout(hintTimer);
+}
+
+/* --------------------------------------------------- 气泡 / 聊天窗 */
+
+function showBubble(text, ms) {
+  const body = String(text || "").trim();
+  if (!bubbleEl || !body) return;
+  bubbleEl.textContent = body;
+  bubbleEl.classList.add("show");
+  clearTimeout(talkTimer);
+  const stay = Number(ms) > 0 ? Number(ms) : Math.max(3200, Math.min(11000, body.length * 190));
+  talkTimer = setTimeout(() => bubbleEl.classList.remove("show"), stay);
+}
+
+function hideBubble() {
+  if (!bubbleEl) return;
+  bubbleEl.classList.remove("show");
+  clearTimeout(talkTimer);
+}
+
+function showChatWindow() {
+  if (!chatEl) return;
+  chatEl.classList.add("show");
+  document.body.classList.add("chat-open");
+  if (chatTimer) clearTimeout(chatTimer);
+  chatTimer = setTimeout(() => {
+    chatTimer = 0;
+    if (chatEl) chatEl.classList.remove("show");
+    document.body.classList.remove("chat-open");
+  }, Math.max(4, chatHoldSec) * 1000);
+}
+
+function appendChat(text) {
+  const body = String(text || "").trim();
+  if (!chatListEl || !body) return;
+  // 聊天窗弹出来时把单条气泡收掉，别两个叠在一起
+  hideBubble();
+
+  const node = document.createElement("div");
+  node.className = "msg";
+  node.textContent = body;
+  chatListEl.appendChild(node);
+
+  const keep = Math.max(1, Math.round(chatMaxMessages));
+  while (chatListEl.children.length > keep) chatListEl.removeChild(chatListEl.firstChild);
+
+  chatListEl.scrollTop = chatListEl.scrollHeight;
+  showChatWindow();
+  mark("chat", body.slice(0, 40));
+}
+
+function clearChat() {
+  if (chatListEl) chatListEl.innerHTML = "";
+  if (chatEl) chatEl.classList.remove("show");
+  document.body.classList.remove("chat-open");
+  if (chatTimer) {
+    clearTimeout(chatTimer);
+    chatTimer = 0;
+  }
+}
+
+/* ------------------------------------------------------------ 语音 */
+
+function refreshVoices() {
+  try {
+    const list = window.speechSynthesis ? window.speechSynthesis.getVoices() : null;
+    voices = Array.isArray(list) ? list : [];
+  } catch {
+    voices = [];
+  }
+  return voices;
+}
+
+function pickVoice() {
+  if (!voices.length) refreshVoices();
+  const want = String(voiceName || "").trim();
+  if (want) {
+    const hit = voices.find((v) => v && v.name === want);
+    if (hit) return hit;
+  }
+  return (
+    voices.find((v) => v && /^zh[-_]CN/i.test(v.lang || "")) ||
+    voices.find((v) => v && /^zh/i.test(v.lang || "")) ||
+    voices.find((v) => v && /chinese|huihui|xiaoxiao|yaoyao|kangkang|hanhan/i.test(v.name || "")) ||
+    null
+  );
+}
+
+function speakText(text, force) {
+  const body = String(text || "").trim();
+  if (!body) return;
+  if (!voiceEnabled && !force) return;
+
+  if (!window.speechSynthesis) {
+    mark("voice-unavailable");
+    return;
+  }
+
+  try {
+    const u = new SpeechSynthesisUtterance(body);
+    const v = pickVoice();
+    if (v) {
+      u.voice = v;
+      u.lang = v.lang || "zh-CN";
+    } else {
+      u.lang = "zh-CN";
+    }
+    u.rate = clampNum(voiceRate, 0.5, 2, 1);
+    u.volume = clampNum(voiceVolume, 0, 1, 1);
+    u.pitch = clampNum(voicePitch, 0.5, 2, 1);
+    u.onerror = (e) => mark("voice-error", String((e && e.error) || ""));
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(u);
+    mark("voice-say", v ? v.name : "default");
+  } catch (e) {
+    mark("voice-failed", String(e && e.message ? e.message : e));
+  }
+}
+
+try {
+  refreshVoices();
+  if (window.speechSynthesis) window.speechSynthesis.onvoiceschanged = refreshVoices;
+} catch {
+  /* 忽略 */
+}
+
+/* ------------------------------------------------------------ 说话 */
+
+function say(payload) {
+  const body = String((payload && payload.text) || "").trim();
+  if (!body) return;
+  const mode = String((payload && payload.mode) || "auto").toLowerCase();
+  const useChat = mode === "chat" || (mode === "auto" && chatEnabled);
+
+  speakText(body, !!(payload && payload.forceVoice));
+
+  if (useChat) appendChat(body);
+  else showBubble(body, payload && payload.ms);
+}
+
+/* ------------------------------------------------------------ 动作 */
+
+/**
+ * 动作池：外部用短名（wave / wink / smile / sway / random），
+ * 这里映射到模型里真实存在的动作组和下标。
+ */
+const MOTIONS = {
+  wave: { group: "动作#6", index: 1, text: "嗯？在叫我吗♪" },
+  wink: { group: "动作#6", index: 1, text: "悄悄眨一下眼——看见了吗？" },
+  smile: { group: "动作#6", index: 3, text: "笑一笑，心情就好啦♪" },
+  sway: { group: "Tick3", index: 3, text: "来做点什么呢……" },
+};
+
+const RANDOM_POOL = ["wave", "wink", "smile", "sway"];
+const EXPRESSIONS = ["星星眼", "闪耀", "表情回正"];
+
+function play(name) {
+  if (!model) return;
+
+  const key = String(name || "").toLowerCase();
+  const picked =
+    MOTIONS[key] || MOTIONS[RANDOM_POOL[Math.floor(Math.random() * RANDOM_POOL.length)]] || MOTIONS.wave;
+
+  try {
+    model.motion(picked.group, picked.index, 3);
+  } catch (e) {
+    PET.log("motion 失败", picked.group, picked.index, String(e));
+  }
+
+  if (Math.random() < 0.45) {
+    try {
+      model.expression(EXPRESSIONS[Math.floor(Math.random() * EXPRESSIONS.length)]);
+    } catch {
+      /* 这个模型没这个表情就算了 */
+    }
+    setTimeout(() => {
+      try {
+        model.expression("表情回正");
+      } catch {
+        /* 忽略 */
+      }
+    }, 2200);
+  }
+
+  if (picked.text) say({ text: picked.text });
+}
+
+/* ------------------------------------------------------------ 布局 */
+
+/**
+ * 模型画布 4200×3500，但人物实际只占其中一块（上下都有空白）。
+ * 这些是实测出来的「人物内容框」，按模型原始单位算；换模型时可以改这里。
+ */
+const CONTENT = { x: 463, y: 248, w: 3359, h: 2958 };
+
+const PERSON_RATIO_0 =
+  PET && Number.isFinite(Number(PET.personRatio)) && Number(PET.personRatio) > 0.1
+    ? Number(PET.personRatio)
+    : Number(window.__cyrenePersonRatio || 0.98);
+
+/** 模型本体缩放：1 = 自适应铺满，>1 放大（会略微裁边），<1 缩小。可在运行时改。 */
+let modelZoom =
+  PET && Number.isFinite(Number(PET.modelZoom)) && Number(PET.modelZoom) > 0.1 ? Number(PET.modelZoom) : 1;
+
+let personRatio = PERSON_RATIO_0;
+
+/**
+ * 布局基准：主进程下发的「配置里的窗口逻辑尺寸」。
+ *
+ * 拖动只改变窗口位置，不应该让模型大小跟着变。之前这里用
+ * renderer.width ÷ devicePixelRatio 现算，Windows 在 150% 缩放、
+ * 拖动透明置顶窗的过程中 devicePixelRatio / renderer 尺寸会有瞬时抖动，
+ * 那一下就会把模型放大或缩小，拖完还停在新的大小上。
+ * 现在模型缩放只认配置尺寸，窗口自己的 resize 不再参与缩放计算。
+ */
+let layoutWidth = 0;
+let layoutHeight = 0;
+
+/** 当前窗口的 CSS 逻辑尺寸。PIXI 的 screen 在 autoDensity 下就是 CSS 像素，比除 DPR 稳。 */
+function currentScreenSize() {
+  const w = Number(app && app.screen && app.screen.width) || Number(window.innerWidth) || 1;
+  const h = Number(app && app.screen && app.screen.height) || Number(window.innerHeight) || 1;
+  return { w: Math.max(1, w), h: Math.max(1, h) };
+}
+
+function layout() {
+  if (!app || !model) return;
+
+  const screen = currentScreenSize();
+  // 配置尺寸优先；还没收到配置时才退回当前窗口尺寸
+  const W = layoutWidth > 0 ? layoutWidth : screen.w;
+  const H = layoutHeight > 0 ? layoutHeight : screen.h;
+
+  // 先按窗口算「自适应铺满」，再乘上手动缩放
+  const base = Math.min((W * 0.92) / CONTENT.w, (H * personRatio) / CONTENT.h);
+  const scale = base * modelZoom;
+
+  model.scale.set(scale);
+  baseY = H - CONTENT.h * scale - H * 0.012;
+  model.x = (W - CONTENT.w * scale) / 2 - CONTENT.x * scale;
+  model.y = baseY - CONTENT.y * scale;
+}
+
+/** 把模型整体平移一点点（呼吸用），基于已算好的 y。 */
+function breathe(offset) {
+  if (!model) return;
+  model.y = baseY - CONTENT.y * model.scale.y + offset;
+}
+
+/* ------------------------------------------------------------ 交互 */
+
+function bindInput() {
+  let down = false;
+  let moved = false;
+  let sx = 0;
+  let sy = 0;
+
+  const onDown = (e) => {
+    if (e.button !== 0) return;
+    down = true;
+    moved = false;
+    sx = e.screenX;
+    sy = e.screenY;
+    PET.dragStart();
+  };
+
+  const onMove = (e) => {
+    // 视线跟随：把窗口内坐标映射到 -1..1 再交给模型
+    if (model) {
+      try {
+        const W = window.innerWidth || 1;
+        const H = window.innerHeight || 1;
+        model.focus((e.clientX / W) * 2 - 1, (e.clientY / H) * 2 - 1);
+      } catch {
+        /* 忽略 */
+      }
+    }
+
+    if (!down) return;
+    const dx = e.screenX - sx;
+    const dy = e.screenY - sy;
+    if (!moved && Math.abs(dx) + Math.abs(dy) > 5) moved = true;
+    if (moved) PET.dragMove(dx, dy);
+  };
+
+  const onUp = () => {
+    if (!down) return;
+    down = false;
+    PET.dragEnd();
+    if (!moved) play("random");
+  };
+
+  window.addEventListener("pointerdown", onDown);
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", () => {
+    if (down) PET.dragEnd();
+    down = false;
+  });
+
+  // 右键：交给宿主弹简版设置，位置取鼠标的屏幕坐标
+  window.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    try {
+      PET.contextMenu({ x: e.screenX, y: e.screenY });
+    } catch {
+      /* 忽略 */
+    }
+  });
+}
+
+/* ------------------------------------------------------------ 启动 */
+
+async function boot() {
+  mark("boot-start", {
+    pixi: typeof PIXI,
+    pixiVer: window.PIXI ? String(PIXI.VERSION || "?") : "-",
+    hasApp: window.PIXI ? typeof PIXI.Application : "-",
+    live2d: typeof (window.PIXI && PIXI.live2d),
+    core: typeof window.Live2DCubismCore,
+    pet: typeof window.cyrenePet,
+    ratio: personRatio,
+    zoom: modelZoom,
+  });
+
+  if (typeof PIXI === "undefined") {
+    hint("PIXI 没加载起来，检查 assets/vendor 里的三个 js", true);
+    return;
+  }
+  if (!PIXI.live2d || !PIXI.live2d.Live2DModel) {
+    hint("Live2D 运行库没注册成功，检查 cubism4.min.js 与 live2dcubismcore.min.js 的加载顺序", true);
+    return;
+  }
+  if (typeof Live2DCubismCore === "undefined") {
+    hint("Cubism Core 没加载，模型解析不了", true);
+    return;
+  }
+
+  hint("人家正在醒过来……");
+  mark("libs-ok");
+
+  app = new PIXI.Application({
+    resizeTo: window,
+    backgroundAlpha: 0,
+    transparent: true,
+    antialias: true,
+    autoDensity: true,
+    resolution: Math.min(window.devicePixelRatio || 1, 2),
+    powerPreference: "high-performance",
+  });
+
+  const view = app.view;
+  view.style.position = "absolute";
+  view.style.inset = "0";
+  stageEl.appendChild(view);
+
+  try {
+    model = await PIXI.live2d.Live2DModel.from(MODEL_URL, {
+      autoInteract: false,
+      autoUpdate: true,
+    });
+  } catch (e) {
+    hint("模型没读出来：" + (e && e.message ? e.message : String(e)), true);
+    mark("model-error", String(e && e.stack ? e.stack : e).slice(0, 400));
+    return;
+  }
+
+  mark("model-loaded", { w: Math.round(model.width), h: Math.round(model.height) });
+
+  app.stage.addChild(model);
+  layout();
+  hideHint();
+
+  // 呼吸：整体极轻微地上下浮动，幅度随身高走
+  let t = 0;
+  app.ticker.add(() => {
+    t += app.ticker.deltaMS / 1000;
+    breathe(Math.sin(t * 1.15) * 2.2);
+  });
+
+  // 开场招呼
+  setTimeout(() => {
+    say({ text: "嗨♪ 人家在这儿呢。" });
+    try {
+      model.motion("Start", 0, 3);
+    } catch {
+      /* 没这个组就算了 */
+    }
+  }, 700);
+
+  PET.log("模型就绪", Math.round(model.width), "x", Math.round(model.height));
+
+  // 宿主推来的话与动作
+  PET.onSay(say);
+  PET.onPlay((payload) => play((payload && payload.name) || "random"));
+  PET.onClickThrough(() => {
+    document.body.style.cursor = "default";
+  });
+
+  // 聊天窗的显示/清空指令
+  PET.onChat((payload) => {
+    const action = payload && payload.action;
+    if (action === "clear") clearChat();
+    else showChatWindow();
+  });
+
+  // 宿主改了配置：尺寸 / 聊天窗 / 语音都从这里同步
+  PET.onConfig((payload) => {
+    if (!payload) return;
+
+    const nextRatio = Number(payload.personRatio);
+    const nextZoom = Number(payload.modelZoom);
+    if (Number.isFinite(nextRatio) && nextRatio > 0.1 && nextRatio <= 1) personRatio = nextRatio;
+    if (Number.isFinite(nextZoom) && nextZoom > 0.1 && nextZoom <= 3) modelZoom = nextZoom;
+
+    // 窗口尺寸只在这个时候更新——用户主动调大小。
+    // 拖动时窗口哪怕被系统推了 1~2px，也不会再改变模型的缩放。
+    const nextW = Number(payload.width);
+    const nextH = Number(payload.height);
+    if (Number.isFinite(nextW) && nextW >= 160) layoutWidth = nextW;
+    if (Number.isFinite(nextH) && nextH >= 180) layoutHeight = nextH;
+
+    if (payload.chatEnabled != null) chatEnabled = payload.chatEnabled !== false;
+    if (payload.chatHoldSec != null) chatHoldSec = clampNum(payload.chatHoldSec, 4, 600, chatHoldSec);
+    if (payload.chatMaxMessages != null) chatMaxMessages = clampNum(payload.chatMaxMessages, 1, 20, chatMaxMessages);
+
+    if (payload.voiceEnabled != null) voiceEnabled = !!payload.voiceEnabled;
+    if (payload.voiceRate != null) voiceRate = clampNum(payload.voiceRate, 0.5, 2, 1);
+    if (payload.voiceVolume != null) voiceVolume = clampNum(payload.voiceVolume, 0, 1, 1);
+    if (payload.voicePitch != null) voicePitch = clampNum(payload.voicePitch, 0.5, 2, 1);
+    if (payload.voiceName != null) voiceName = String(payload.voiceName || "");
+
+    layout();
+    mark("config-applied", {
+      ratio: personRatio,
+      zoom: modelZoom,
+      width: layoutWidth,
+      height: layoutHeight,
+      chat: chatEnabled,
+      voice: voiceEnabled,
+    });
+  });
+
+  // 告诉宿主「我准备好了」，请它把当前配置推一遍
+  try {
+    PET.ready();
+  } catch {
+    /* 忽略 */
+  }
+
+  // 窗口尺寸基准已经由配置锁定，resize 只在还没拿到配置时兜一次。
+  // 拖动窗口时 Windows 会发来 1~2px 的假 resize，这种抖动不能让模型重新缩放。
+  window.addEventListener("resize", () => {
+    if (!layoutWidth || !layoutHeight) layout();
+  });
+}
+
+bindInput();
+boot().catch((e) => {
+  hint("启动失败：" + (e && e.message ? e.message : String(e)), true);
+  PET.log("boot 失败", String(e && e.stack ? e.stack : e));
+});
