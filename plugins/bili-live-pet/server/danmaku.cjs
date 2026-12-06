@@ -291,10 +291,41 @@ function startDanmakuBridge(opts = {}) {
     socket.binaryType = "arraybuffer";
 
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("弹幕服务器连接超时")), 12000);
+      let settled = false;
 
-      socket.addEventListener("open", () => {
+      const cleanup = () => {
         clearTimeout(timer);
+        socket.removeEventListener("open", onOpen);
+        socket.removeEventListener("error", onError);
+        socket.removeEventListener("close", onClose);
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const succeed = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        // 只 reject 不关 socket 的话，迟到的 open 仍会发认证、起心跳；
+        // 此时 connect() 已重试并覆盖全局 ws，stop() 也关不到这条旧连接。
+        try {
+          socket.close();
+        } catch {
+          /* 忽略 */
+        }
+        fail(new Error("弹幕服务器连接超时"));
+      }, 12000);
+
+      function onOpen() {
+        if (settled) return;
         const auth = {
           uid: 0,
           roomid: realRoomId,
@@ -306,7 +337,7 @@ function startDanmakuBridge(opts = {}) {
         try {
           socket.send(encodePacket(OP_AUTH, JSON.stringify(auth)));
         } catch (e) {
-          reject(e);
+          fail(e);
           return;
         }
 
@@ -320,18 +351,20 @@ function startDanmakuBridge(opts = {}) {
           }
         }, 30000);
 
-        resolve();
-      });
+        succeed();
+      }
 
-      socket.addEventListener("error", () => {
-        clearTimeout(timer);
-        reject(new Error("弹幕服务器连接失败"));
-      });
+      function onError() {
+        fail(new Error("弹幕服务器连接失败"));
+      }
 
-      socket.addEventListener("close", () => {
-        clearTimeout(timer);
-        reject(new Error("弹幕服务器提前关闭"));
-      });
+      function onClose() {
+        fail(new Error("弹幕服务器提前关闭"));
+      }
+
+      socket.addEventListener("open", onOpen);
+      socket.addEventListener("error", onError);
+      socket.addEventListener("close", onClose);
     });
 
     // 认证握手期间被停用：这条连接不该再留下来收事件

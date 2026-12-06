@@ -405,7 +405,7 @@ function wireInteraction(app) {
   /** 交给 AI 接一句；没接管时返回 null，模板气泡已经发出去了 */
   app.letAiReply = (kind, event) => {
     if (!aiEngine || !aiEngine.enabled || !aiEngine.willHandle(kind)) return null;
-    return aiEngine.handle(kind, event, gate.emit, gate.takePending() || undefined);
+    return aiEngine.handle(kind, event, gate.emit, gate.takePending() || undefined, gate.rawEmit);
   };
 
   if (aiEngine.enabled) {

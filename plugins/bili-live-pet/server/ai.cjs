@@ -182,7 +182,9 @@ function sliceWav(buf, info, maxSec) {
   const body = buf.subarray(info.dataOff, info.dataOff + want);
   const header = Buffer.from(buf.subarray(0, info.dataOff));
   header.writeUInt32LE(Math.max(0, header.length - 8 + body.length), 4);
-  header.writeUInt32LE(body.length, 40);
+  // data 块前面可能有 LIST/JUNK 等附加块，长度字段不在固定偏移 40，
+  // 而是紧挨着 data 内容：dataOff - 4。
+  header.writeUInt32LE(body.length, info.dataOff - 4);
   return Buffer.concat([header, body]);
 }
 
@@ -294,7 +296,7 @@ function compactSilence(buf, opts = {}) {
   const body = Buffer.concat(chunks);
   const header = Buffer.from(buf.subarray(0, info.dataOff));
   header.writeUInt32LE(Math.max(0, header.length - 8 + body.length), 4);
-  header.writeUInt32LE(body.length, 40);
+  header.writeUInt32LE(body.length, info.dataOff - 4);
 
   const out = Buffer.concat([header, body]);
   const outInfo = readWav(out);
@@ -441,6 +443,11 @@ function createAiEngine(options = {}) {
   let pumping = false;
   const queueMax = Math.max(1, Math.min(50, Number(cfg.reply.queueMax) || 4));
 
+  /** 每次 stop() 自增；旧任务发现代数变了就整条作废 */
+  let generation = 0;
+  /** 正在跑的 HTTP 请求，stop() 时统一 abort */
+  const inflight = new Set();
+
   const llmReady = Boolean(cfg.llm.baseUrl && cfg.llm.model && cfg.llm.apiKey);
   const ttsReady = Boolean(cfg.tts.enabled && cfg.tts.baseUrl && cfg.tts.model && cfg.tts.apiKey);
 
@@ -477,6 +484,7 @@ function createAiEngine(options = {}) {
    */
   async function postJson(url, body, headers, timeoutMs) {
     const controller = new AbortController();
+    inflight.add(controller);
     const limitMs = Math.max(1000, Number(timeoutMs) || 12000);
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -493,21 +501,42 @@ function createAiEngine(options = {}) {
         signal: controller.signal,
       });
     } catch (e) {
+      inflight.delete(controller);
       clearTimeout(timer);
       throw e;
     }
 
     let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      inflight.delete(controller);
+    };
+
     return {
       res,
       limitMs,
       timedOut() {
         return timedOut;
       },
-      finish() {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timer);
+      /** 读完 body 后收尾；只清计时器，不动连接 */
+      finish,
+      /** 不再读这条响应时主动断掉，别把半开的连接留到超时之后 */
+      abort() {
+        try {
+          if (res.body && typeof res.body.cancel === "function") {
+            res.body.cancel().catch(() => {});
+          }
+        } catch {
+          /* 忽略 */
+        }
+        try {
+          controller.abort();
+        } catch {
+          /* 忽略 */
+        }
+        finish();
       },
     };
   }
@@ -573,7 +602,7 @@ function createAiEngine(options = {}) {
       if (res.status === 429) {
         state.stats.rateLimited += 1;
         if (attempt >= retries) return handle;
-        handle.finish();
+        handle.abort();
         attempt += 1;
         log(`${label} 被限流，${waitMs}ms 后重试（第 ${attempt} 次）`);
         await sleep(waitMs);
@@ -583,7 +612,7 @@ function createAiEngine(options = {}) {
       // 5xx 也重试一次，服务端偶发抽风
       if (res.status >= 500 && attempt < retries) {
         state.stats.serverErrorRetried += 1;
-        handle.finish();
+        handle.abort();
         attempt += 1;
         log(`${label} 服务端 ${res.status}，${waitMs}ms 后重试（第 ${attempt} 次）`);
         await sleep(waitMs);
@@ -684,6 +713,7 @@ function createAiEngine(options = {}) {
       // 那边卡住时同样会把后面的语音队列全堵死。
       const limitMs = Math.max(1000, Number(timeoutMs) || 12000);
       const controller = new AbortController();
+      inflight.add(controller);
       const timer = setTimeout(() => controller.abort(), limitMs);
       try {
         const res = await fetch(directUrl, { signal: controller.signal });
@@ -698,6 +728,7 @@ function createAiEngine(options = {}) {
         throw e;
       } finally {
         clearTimeout(timer);
+        inflight.delete(controller);
       }
     }
 
@@ -954,39 +985,53 @@ function createAiEngine(options = {}) {
    * 生成并交付一次回应。
    * @param {string} kind  danmaku / gift / guard / superChat / enter
    * @param {object} e     事件本体
-   * @param {(payload:object)=>void} emit  往页面推
+   * @param {(payload:object)=>void} emit  往页面推（会经过气泡闸门）
    * @param {object} [fallback]  生成失败时用的模板气泡 { text, name, ms }
+   * @param {(payload:object)=>void} [rawEmit] 绕过闸门直推；回退气泡用
    */
-  function handle(kind, e, emit, fallback) {
+  function handle(kind, e, emit, fallback, rawEmit) {
     if (!shouldHandle(kind)) return Promise.resolve(null);
 
     // 事件先记进上下文，顺序和直播间里看到的一致
     note(kind, e);
 
+    const fallbackEmit = typeof rawEmit === "function" ? rawEmit : emit;
+
     return new Promise((resolve) => {
       // 队列满了要丢一条：先丢普通弹幕，礼物/上舰/SC 尽量留着
       if (jobs.length >= queueMax) {
         const at = pickDroppable();
-        const [dropped] = jobs.splice(at, 1);
+
+        // 全是礼物/上舰/SC 时，不能再拿付费事件给普通弹幕让位。
+        // 这条新弹幕自己就是低优先级，丢掉它，模板气泡照常出一次。
+        if (at < 0 && kind === "danmaku") {
+          state.stats.dropped += 1;
+          log("队列里全是付费事件，丢掉新来的普通弹幕");
+          if (fallback && fallbackEmit) fallbackEmit(fallback);
+          resolve(null);
+          return;
+        }
+
+        const [dropped] = jobs.splice(at >= 0 ? at : 0, 1);
         if (dropped) {
           state.stats.dropped += 1;
           log("排队太多，丢掉最早那条", dropped.kind);
           if (dropped.resolve) dropped.resolve(null);
-          if (dropped.fallback && dropped.emit) dropped.emit(dropped.fallback);
+          if (dropped.fallback && dropped.fallbackEmit) dropped.fallbackEmit(dropped.fallback);
         }
       }
 
-      jobs.push({ kind, e, emit, fallback, resolve });
+      jobs.push({ kind, e, emit, fallback, fallbackEmit, resolve });
       void pump();
     });
   }
 
-  /** 丢谁：优先最早的普通弹幕；都在意就丢最早的 */
+  /** 丢谁：优先最早的普通弹幕；没有低优先级任务时返回 -1 */
   function pickDroppable() {
     for (let i = 0; i < jobs.length; i += 1) {
       if (jobs[i].kind === "danmaku") return i;
     }
-    return 0;
+    return -1;
   }
 
   /**
@@ -998,41 +1043,66 @@ function createAiEngine(options = {}) {
   async function pump() {
     if (pumping) return;
     pumping = true;
+    const myGeneration = generation;
 
-    while (jobs.length) {
-      const job = jobs.shift();
-      let out = null;
-      try {
-        out = await runJob(job.kind, job.e, job.emit, job.fallback);
-      } catch (err) {
-        log("处理出错", err && err.message ? err.message : String(err));
+    try {
+      while (jobs.length && myGeneration === generation) {
+        const job = jobs.shift();
+        let out = null;
+        try {
+          out = await runJob(job.kind, job.e, job.emit, job.fallback, job.fallbackEmit, myGeneration);
+        } catch (err) {
+          log("处理出错", err && err.message ? err.message : String(err));
+        }
+        if (job.resolve) job.resolve(out);
       }
-      if (job.resolve) job.resolve(out);
+    } finally {
+      // stop() 之后可能已经起了新的 pump，别把它的运行标志提前清掉
+      if (myGeneration === generation) pumping = false;
     }
-
-    pumping = false;
   }
 
-  async function runJob(kind, e, emit, fallback) {
+  /** 等 minGap；stop() 之后立刻返回 false，不再把整段等待走完 */
+  async function waitGap(ms, active) {
+    const step = 100;
+    let left = ms;
+    while (left > 0) {
+      if (!active()) return false;
+      const chunk = Math.min(step, left);
+      await sleep(chunk);
+      left -= chunk;
+    }
+    return active();
+  }
+
+  async function runJob(kind, e, emit, fallback, fallbackEmit, myGeneration) {
+    const active = () => myGeneration === generation;
+
     const gap = Math.max(0, Number(cfg.reply.minGapMs) || 0);
     const wait = Math.max(0, state.lastReplyAt + gap - Date.now());
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    if (wait > 0 && !(await waitGap(wait, active))) return null;
+    if (!active()) return null;
     state.lastReplyAt = Date.now();
 
     let line = "";
     try {
       line = await generateLine(kind, e);
+      if (!active()) return null;
       if (!line) throw new Error("模型返回了空台词");
       state.stats.generated += 1;
       state.stats.lastText = line;
       state.stats.lastAt = Date.now();
     } catch (err) {
+      if (!active()) return null;
       state.stats.generateFailed += 1;
       state.stats.lastError = err && err.message ? err.message : String(err);
       log("台词生成失败", state.stats.lastError);
-      if (fallback && emit) emit(fallback);
+      // 走裸广播：这个 fallback 还带着 AI kind，过闸门会再被扣住
+      if (fallback && fallbackEmit) fallbackEmit(fallback);
       return null;
     }
+
+    if (!active()) return null;
 
     const payload = {
       type: "say",
@@ -1047,6 +1117,7 @@ function createAiEngine(options = {}) {
     let voice = null;
     try {
       const found = await synthesize(line);
+      if (!active()) return null;
       if (found) {
         voice = found;
         state.stats.spoken += 1;
@@ -1062,6 +1133,7 @@ function createAiEngine(options = {}) {
         }
       }
     } catch (err) {
+      if (!active()) return null;
       state.stats.speakFailed += 1;
       state.stats.lastError = err && err.message ? err.message : String(err);
       log("语音合成失败", state.stats.lastError);
@@ -1097,6 +1169,10 @@ function createAiEngine(options = {}) {
           return;
         }
         push(payload);
+      },
+      /** 绕过闸门直推：失败回退、队列丢弃时用，避免又被扣回 pending */
+      rawEmit(payload) {
+        if (payload) push(payload);
       },
       /** 取出被按住的模板气泡（可能为 null） */
       takePending() {
@@ -1156,6 +1232,18 @@ function createAiEngine(options = {}) {
       };
     },
     stop() {
+      // 代数一变，已经被 pump 取走的任务就知道自己作废了；
+      // 再把在途请求掐掉，别让旧响应回来继续广播或合成语音。
+      generation += 1;
+      for (const controller of inflight) {
+        try {
+          controller.abort();
+        } catch {
+          /* 忽略 */
+        }
+      }
+      inflight.clear();
+
       // 把排队的都放掉，别让调用方永远挂在那儿
       while (jobs.length) {
         const job = jobs.shift();

@@ -177,6 +177,14 @@ async function main() {
 
   let cfg = readConfig();
 
+  // --room 是本次运行的临时覆盖：写进 cfg 再交给运行时，不直接改 config.json。
+  if (args.room) {
+    cfg = {
+      ...cfg,
+      danmaku: { ...cfg.danmaku, enabled: true, roomId: Number(args.room) || 0 },
+    };
+  }
+
   // 端到端自检专用：固定走模板链路，不调用真实模型（BILI_PET_NO_AI=1）
   if (process.env.BILI_PET_NO_AI === "1") {
     cfg = { ...cfg, ai: { ...cfg.ai, enabled: false } };
@@ -233,7 +241,7 @@ async function main() {
   /** 交给 AI 接一句；没接管就返回 null，模板气泡已经发出去了 */
   function letAiReply(kind, event) {
     if (!rt.ai || !rt.ai.enabled || !rt.ai.willHandle(kind)) return null;
-    return rt.ai.handle(kind, event, rt.gate.emit, rt.gate.takePending() || undefined);
+    return rt.ai.handle(kind, event, rt.gate.emit, rt.gate.takePending() || undefined, rt.gate.rawEmit);
   }
 
   function buildRuntime() {
