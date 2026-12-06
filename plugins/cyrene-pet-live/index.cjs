@@ -927,6 +927,10 @@ function installIpc(ctx) {
     const add = (name, handler) => {
       const channel = ch(name);
       try {
+        // 插件刷新会清模块缓存：新实例的 ipcHandlers 还是空的，removeIpc() 够不着
+        // 旧实例挂上去的监听，直接 on 会让同一条消息被新旧两份闭包各跑一遍。
+        // 通道名带插件前缀，先按名字清干净，再挂自己这一份。
+        ipcMain.removeAllListeners(channel);
         ipcMain.on(channel, handler);
         ipcHandlers.push([channel, handler]);
       } catch (e) {
@@ -1052,12 +1056,14 @@ function installIpc(ctx) {
       }
     }
     if (action === "reset-size") {
-      const next = applySize({ scale: 1, zoom: 1 });
-      return { ok: true, config: { ...next, ...sizeSummary() } };
+      applySize({ scale: 1, zoom: 1 });
+      // 面板拿到返回值会直接重画：给完整快照，别让它把「桌宠没开」「v?」画出来
+      return { ok: true, config: configSnapshot() };
     }
     if (action === "watch-now") {
       const r = await watchOnce({ notify: true, evaluate: true });
-      return r.ok ? { ok: true, path: r.path, config: { ...cfg, ...watchSummary() } } : { ok: false, message: r.message };
+      // 同上：缺 alive / visible / version，点一次「现在看一次」面板就会误判
+      return r.ok ? { ok: true, path: r.path, config: configSnapshot() } : { ok: false, message: r.message };
     }
     if (action === "open-settings") {
       const p = await ensurePanel();
@@ -1433,7 +1439,8 @@ async function watchOnce({ notify = true, evaluate = null } = {}) {
  * 只看「说出口了」就清当前项，会把别人还没看的新图一起清掉。
  */
 function clearReview(path) {
-  const target = String(path || "").trim() || (pendingReview ? pendingReview.path : "");
+  // 必须指名要核销哪一张：不给路径就什么都不做，别拿「当前待评价」当默认值
+  const target = String(path || "").trim();
   if (!target) return false;
 
   if (pendingReview && pendingReview.path === target) {
@@ -1605,7 +1612,7 @@ function buildTools() {
       id: "cyrene-pet-live_say",
       name: "让桌面上的昔涟说一句话",
       description:
-        "在桌面桌宠头顶显示一句话。用户说「让她说……」「跟桌面上的昔涟说一声」「让桌宠提醒我」时使用；读屏评价会自动进头顶聊天窗，也用它说出来。text 是要显示的原话，一到两句、别太长；mode 选 chat（头顶聊天窗口，可累积）或 bubble（单条气泡，会自己消失），不填按当前设置走；ms 是气泡停留毫秒数，可不填；shot 是这次评价对应的截图路径——读屏提示里给了路径时原样传进来，只核销这一张，不传就按当前待评价那张算。",
+        "在桌面桌宠头顶显示一句话。用户说「让她说……」「跟桌面上的昔涟说一声」「让桌宠提醒我」时使用；读屏评价会自动进头顶聊天窗，也用它说出来。text 是要显示的原话，一到两句、别太长；mode 选 chat（头顶聊天窗口，可累积）或 bubble（单条气泡，会自己消失），不填按当前设置走；ms 是气泡停留毫秒数，可不填；shot 是这次评价对应的截图路径——读屏提示里给了路径时原样传进来，只核销这一张；不传就只当普通一句话说，不会动任何待评价的截图。",
       risk: "safe",
       effectKind: "write",
       inputSchema: {
@@ -1628,9 +1635,10 @@ function buildTools() {
         } else if (!win.isVisible()) {
           showWindow();
         }
-        // 这条话对应哪张截图，必须在开口前就定下来：
-        // 等窗口就绪的这段时间里，新的抓屏可能已经把 pendingReview 换成另一张了
-        const reviewTarget = String((args && args.shot) || "").trim() || (pendingReview ? pendingReview.path : "");
+        // 只有显式带了 shot 才算「在读这张图」：
+        // 兜底取 pendingReview 会把一条普通提醒误当成评价，说完就把待办核销掉。
+        // 读屏提示里已经要求把路径原样传进来，正常流程不会漏。
+        const reviewTarget = String((args && args.shot) || "").trim();
         // 读屏评价一律进头顶聊天窗，其它话按参数走
         const isReview = !!reviewTarget;
         const wanted = String((args && args.mode) || "auto").toLowerCase();
