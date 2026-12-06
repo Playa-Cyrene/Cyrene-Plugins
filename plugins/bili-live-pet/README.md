@@ -540,7 +540,7 @@ Uncaught ReferenceError: process is not defined (cubism4.min.js:1)
 
 - `netstat -ano | findstr ":8848"` 有没有来自 livehime 的 ESTABLISHED
 - `http://127.0.0.1:8848/api/health` 的 `clients` 是否 ≥ 1
-- 访问日志 `tools/access.log`（每次请求都会记一行）
+- 访问日志（每次请求都会记一行）：Windows 在 `%TEMP%\cyrene-live-pet-access.log`，macOS 在 `$TMPDIR/cyrene-live-pet-access.log`，Linux 在 `/tmp/cyrene-live-pet-access.log`——位置取自 Node 的 `os.tmpdir()`，所以就是文件的真实落点
 - 直播姬日志 `%LOCALAPPDATA%\bililive\User Data\bililive_debug.log` 里的 `[obs-browser: '昔涟挂件']`
 
 ---

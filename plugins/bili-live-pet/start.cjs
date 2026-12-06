@@ -18,24 +18,40 @@ const { spawn } = require("node:child_process");
 
 const { createServer } = require("./server/app.cjs");
 const { startDanmakuBridge } = require("./server/danmaku.cjs");
-const { createInteraction } = require("./server/interact.cjs");
+const { createInteraction, normalize } = require("./server/interact.cjs");
 const { createAiEngine, DEFAULTS: AI_DEFAULTS } = require("./server/ai.cjs");
 
 const ROOT = path.resolve(__dirname);
 const CONFIG_PATH = path.join(ROOT, "config.json");
 const VERSION = "1.1.6";
 
+/**
+ * 弹幕段的默认值。
+ *
+ * 互动引擎那套配置（关键词表、进场欢迎、礼物/上舰模板）都在 interact.cjs 里，
+ * 这里只补上弹幕桥自己的开关和房间号。少了这些字段，设置页会拿空数组和空串
+ * 去填，用户随手保存一次就把内置默认值写没了。
+ */
+const DANMAKU_DEFAULTS = { ...normalize(), enabled: false, roomId: 0 };
+
 const DEFAULT_CONFIG = {
   port: 8848,
   personRatio: 0.98,
   modelZoom: 1,
   bubbleMs: 6000,
-  danmaku: {
-    enabled: false,
-    roomId: 0,
-  },
+  danmaku: DANMAKU_DEFAULTS,
   ai: AI_DEFAULTS,
 };
+
+/** 补全 danmaku 段：互动字段走 interact 的默认值，开关和房间号单独留 */
+function mergeDanmaku(raw) {
+  const d = raw && typeof raw === "object" ? raw : {};
+  return {
+    ...normalize(d),
+    enabled: d.enabled === true,
+    roomId: Math.max(0, Math.round(Number(d.roomId) || 0)),
+  };
+}
 
 function readConfig() {
   let raw = null;
@@ -51,7 +67,7 @@ function readConfig() {
   const cfg = {
     ...DEFAULT_CONFIG,
     ...(raw || {}),
-    danmaku: { ...DEFAULT_CONFIG.danmaku, ...((raw && raw.danmaku) || {}) },
+    danmaku: mergeDanmaku(raw && raw.danmaku),
     ai: {
       ...AI_DEFAULTS,
       ...rawAi,
@@ -393,9 +409,8 @@ async function main() {
     next.bubbleMs = Math.round(Math.min(30000, Math.max(1000, Number(next.bubbleMs) || 6000)));
     next.personRatio = Math.min(1.2, Math.max(0.3, Number(next.personRatio) || 0.98));
     next.modelZoom = Math.min(2.5, Math.max(0.3, Number(next.modelZoom) || 1));
-    if (next.danmaku) {
-      next.danmaku.roomId = Math.max(0, Math.round(Number(next.danmaku.roomId) || 0));
-    }
+    // 弹幕段兜底：缺的互动字段按默认值补齐，别把空值写进 config.json
+    next.danmaku = mergeDanmaku(next.danmaku);
 
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2) + "\n", "utf8");
     cfg = next;
