@@ -1261,13 +1261,17 @@ function play(name) {
 function setClickThrough(on) {
   const next = !!on;
   saveConfig({ clickThrough: next });
-  if (!isAlive()) return next;
-  try {
-    win.setIgnoreMouseEvents(next, { forward: true });
-    win.webContents.send(ch("click-through"), { on: next });
-  } catch {
-    /* 忽略 */
+  if (isAlive()) {
+    try {
+      win.setIgnoreMouseEvents(next, { forward: true });
+      win.webContents.send(ch("click-through"), { on: next });
+    } catch {
+      /* 忽略 */
+    }
   }
+  // 设置面板也得跟着变：它按旧的 .on 状态决定下次点发送 on 还是 off，
+  // 不广播的话首次点击只会重复已经生效的值，看起来像点不动。
+  broadcastConfig();
   return next;
 }
 

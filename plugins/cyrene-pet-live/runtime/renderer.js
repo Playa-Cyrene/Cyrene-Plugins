@@ -81,6 +81,15 @@ const pendingCommands = [];
 const PENDING_COMMANDS_MAX = 24;
 
 /**
+ * 这个窗口里宿主有没有让它说过话（含还在排队的那些）。
+ *
+ * 开场招呼是自动播的；如果启动期正好排了一条外部 say，回放之后那句招呼
+ * 会把气泡顶掉、也会 cancel 掉正在朗读的语音，而工具早就回报成功了。
+ * 所以只要宿主开过口，这句招呼就免了。
+ */
+let hostSpoke = false;
+
+/**
  * 宿主推过来的配置有没有到手。
  *
  * 聊天窗和语音的开关都在配置里，没等到就回放指令，这一句会按默认的
@@ -398,12 +407,12 @@ function bindInput() {
   };
 
   const onMove = (e) => {
-    // 视线跟随：把窗口内坐标映射到 -1..1 再交给模型
+    // 视线跟随：Live2DModel.focus 收的是画布像素，内部会先 toModelPosition
+    // 逆变换再归一化。这里若先压成 -1..1，等于把整屏的输入都塞进模型左上角，
+    // 光标怎么动眼神都不跟。
     if (model) {
       try {
-        const W = window.innerWidth || 1;
-        const H = window.innerHeight || 1;
-        model.focus((e.clientX / W) * 2 - 1, (e.clientY / H) * 2 - 1);
+        model.focus(e.clientX, e.clientY);
       } catch {
         /* 忽略 */
       }
@@ -546,7 +555,11 @@ function applyConfig(payload) {
  * 解码前就已经是 alive 状态，晚注册就会丢指令。
  */
 function bindHostMessages() {
-  PET.onSay((payload) => runOrQueue(() => say(payload)));
+  PET.onSay((payload) => {
+    // 记下来：开场招呼看到这个标志就不播了，免得顶掉这条
+    hostSpoke = true;
+    runOrQueue(() => say(payload));
+  });
   PET.onPlay((payload) => runOrQueue(() => play((payload && payload.name) || "random")));
   PET.onClickThrough(() => {
     document.body.style.cursor = "default";
@@ -635,8 +648,10 @@ async function boot() {
     breathe(Math.sin(t * 1.15) * 2.2);
   });
 
-  // 开场招呼
+  // 开场招呼：宿主这段时间里已经让它说过话就跳过，
+  // 别把排队回放的那句顶掉，也别 cancel 正在朗读的语音
   setTimeout(() => {
+    if (hostSpoke) return;
     say({ text: "嗨♪ 人家在这儿呢。" });
     try {
       model.motion("Start", 0, 3);
