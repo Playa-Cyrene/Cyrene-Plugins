@@ -259,6 +259,15 @@ function speakText(text, force) {
   }
 }
 
+/** 立刻掐掉正在朗读的那一条（「一键静音」要马上生效，不能等它念完）。 */
+function stopSpeaking() {
+  try {
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+  } catch {
+    /* 没有语音引擎就什么都不用做 */
+  }
+}
+
 try {
   refreshVoices();
   if (window.speechSynthesis) window.speechSynthesis.onvoiceschanged = refreshVoices;
@@ -425,11 +434,19 @@ function bindInput() {
     if (moved) PET.dragMove(dx, dy);
   };
 
-  const onUp = () => {
+  const onUp = (e) => {
     if (!down) return;
     down = false;
     PET.dragEnd();
-    if (!moved) play("random");
+    if (moved) return;
+    // 聊天窗开着时，点窗外那一片先把它收起来（README 里写过这一条）；
+    // 点在窗内留着，方便看完最后一条再走。没开窗才播个动作。
+    const overChat = !!(chatEl && e && e.target && chatEl.contains(e.target));
+    if (chatEl && chatEl.classList.contains("show") && !overChat) {
+      hideChatWindow();
+      return;
+    }
+    play("random");
   };
 
   window.addEventListener("pointerdown", onDown);
@@ -527,7 +544,13 @@ function applyConfig(payload) {
   if (payload.chatHoldSec != null) chatHoldSec = clampNum(payload.chatHoldSec, 4, 600, chatHoldSec);
   if (payload.chatMaxMessages != null) chatMaxMessages = clampNum(payload.chatMaxMessages, 1, 20, chatMaxMessages);
 
-  if (payload.voiceEnabled != null) voiceEnabled = !!payload.voiceEnabled;
+  if (payload.voiceEnabled != null) {
+    const nextVoice = !!payload.voiceEnabled;
+    // 从开切到关：先把已经在念的那条掐掉。
+    // 只改布尔值的话，「一键静音」对当前这一句完全无效，得等它自己念完。
+    if (voiceEnabled && !nextVoice) stopSpeaking();
+    voiceEnabled = nextVoice;
+  }
   if (payload.voiceRate != null) voiceRate = clampNum(payload.voiceRate, 0.5, 2, 1);
   if (payload.voiceVolume != null) voiceVolume = clampNum(payload.voiceVolume, 0, 1, 1);
   if (payload.voicePitch != null) voicePitch = clampNum(payload.voicePitch, 0.5, 2, 1);

@@ -34,6 +34,13 @@ const MINI_H = 545;
 const BASE_W = 460;
 const BASE_H = 580;
 
+/**
+ * 窗口单边像素上限。
+ * loadConfig() 读配置时按它收，fitToScreen() 也算它——两处必须是同一个数，
+ * 否则用户存下 3000，重启被读成 2000，比例和尺寸都会对不上。
+ */
+const MAX_SIDE = 2000;
+
 const DEFAULT_CONFIG = {
   width: BASE_W,
   height: BASE_H,
@@ -161,8 +168,8 @@ function loadConfig(ctx) {
   const next = { ...DEFAULT_CONFIG, ...(saved && typeof saved === "object" ? saved : {}) };
   // 下限要和 fitToScreen / 设置界面一致：35% 大约是 161×203，
   // 这里若卡 200×220，用户存下的合法小尺寸重启后会被悄悄放大。
-  next.width = clampNumber(next.width, 160, 2000, DEFAULT_CONFIG.width);
-  next.height = clampNumber(next.height, 180, 2000, DEFAULT_CONFIG.height);
+  next.width = clampNumber(next.width, 160, MAX_SIDE, DEFAULT_CONFIG.width);
+  next.height = clampNumber(next.height, 180, MAX_SIDE, DEFAULT_CONFIG.height);
   next.personRatio = clampNumber(next.personRatio, 0.3, 1, DEFAULT_CONFIG.personRatio);
   next.modelZoom = clampNumber(next.modelZoom, 0.3, 2.5, DEFAULT_CONFIG.modelZoom);
   next.clickThrough = !!next.clickThrough;
@@ -468,10 +475,13 @@ function workArea(point) {
   }
 }
 
-/** 尺寸收进屏幕装得下的范围；超限时等比收，保持窗口比例。 */
+/**
+ * 尺寸收进「屏幕装得下、且不超过 MAX_SIDE」的范围；超限时等比收，保持窗口比例。
+ * 上限和 loadConfig() 用同一个数：不然 4K 屏上存下 3000，重启会被读成 2000。
+ */
 function fitToScreen(width, height, area = workArea()) {
-  const maxW = Math.round(area.width * 0.95);
-  const maxH = Math.round(area.height * 0.95);
+  const maxW = Math.min(MAX_SIDE, Math.round(area.width * 0.95));
+  const maxH = Math.min(MAX_SIDE, Math.round(area.height * 0.95));
 
   // 先算原始尺寸，再统一乘缩比；不要先各自 clamp，否则比例会歪
   const w = clampNumber(width, 160, Number.MAX_SAFE_INTEGER, BASE_W);
@@ -1434,6 +1444,11 @@ async function watchOnce({ notify = true, evaluate = null } = {}) {
   pruneShots(SHOTS_KEEP, pendingReview ? pendingReview.path : shot.path);
 
   log("读屏抓了一张", shot.path, shouldReview ? "(等评价)" : wantEvaluate ? "(只截图，不送对话)" : "");
+
+  // 抓屏状态变了（lastShot / pendingReview），面板上「还没抓过」「待评价」那些字
+  // 全靠广播刷新；不发的话已打开的设置页会一直是旧值。
+  broadcastConfig();
+
   return { ok: true, ...lastShot };
 }
 
@@ -1450,6 +1465,7 @@ function clearReview(path) {
   if (pendingReview && pendingReview.path === target) {
     log("读屏评价已完成", target);
     pendingReview = reviewBacklog.length ? reviewBacklog.pop() : null;
+    markShotReviewed(target);
     return true;
   }
 
@@ -1457,9 +1473,21 @@ function clearReview(path) {
   if (idx >= 0) {
     log("读屏评价已完成（补交）", target);
     reviewBacklog.splice(idx, 1);
+    markShotReviewed(target);
     return true;
   }
   return false;
+}
+
+/**
+ * 给「已经评价过」的那张图留个记号。
+ *
+ * 核销把 pendingReview 清空之后，lastShot 还指着同一张；
+ * 没有这个记号，Prompt Provider 的普通提醒分支会每轮把这张图再送一遍，
+ * 她又会重新读图、重新说话。
+ */
+function markShotReviewed(path) {
+  if (lastShot && lastShot.path === path) lastShot.reviewed = true;
 }
 
 /** 按配置重排读屏定时器。开关关掉就清空。 */
@@ -2079,7 +2107,8 @@ async function register(ctx) {
             pendingReview = null;
             reviewBacklog.length = 0;
           }
-        } else if (cfg.watchEnabled && cfg.watchNotify && lastShot && lastShot.path && lastShot.at) {
+        } else if (cfg.watchEnabled && cfg.watchNotify && lastShot && lastShot.path && lastShot.at && !lastShot.reviewed) {
+          // reviewed 的那张已经评价过了：别再每轮把同一条路径和读图建议送一遍
           const ageMin = Math.round((now - lastShot.at) / 60000);
           if (ageMin <= Math.max(30, Math.round(cfg.watchIntervalSec / 60) * 3)) {
             lines.push(
