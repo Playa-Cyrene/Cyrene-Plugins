@@ -182,6 +182,9 @@ function startDanmakuBridge(opts = {}) {
         opts.onGift &&
           opts.onGift({
             user: String(d.uname || "观众"),
+            // handleGift() 的冷却键优先用 uid；只留昵称时，
+            // 两个同名观众会被当成同一个人，后一位就谢不到了。
+            uid: Number(d.uid) || 0,
             giftName: String(d.giftName || "礼物"),
             num: Number(d.num) || 1,
             price: Number(d.total_coin) || Number(d.coin_type === "gold" ? d.price * (d.num || 1) : 0) || 0,
@@ -199,6 +202,7 @@ function startDanmakuBridge(opts = {}) {
         opts.onSuperChat &&
           opts.onSuperChat({
             user: String((d.user_info && d.user_info.uname) || "观众"),
+            uid: Number((d.user_info && d.user_info.uid) || d.uid) || 0,
             text: String(d.message || "").trim(),
             price: Number(d.price) || 0,
             at: Date.now(),

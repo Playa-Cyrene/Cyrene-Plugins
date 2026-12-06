@@ -1104,10 +1104,16 @@ function createAiEngine(options = {}) {
 
     if (!active()) return null;
 
+    // 昵称显不显示由互动引擎按 danmaku.showName 处理过 —— 被按住的那条
+    // 模板气泡里已经是处理后的结果（关掉时是空串）。AI 接管时沿用这份，
+    // 免得用户关了「显示昵称」又被写回观众名。
+    const fallbackName = fallback && typeof fallback === "object" ? fallback.name : undefined;
+    const displayName = typeof fallbackName === "string" ? fallbackName : String((e && e.user) || "");
+
     const payload = {
       type: "say",
       text: line,
-      name: String((e && e.user) || ""),
+      name: displayName,
       ms: Math.max(1600, Math.min(20000, 900 + line.length * 130)),
       at: Date.now(),
       ai: true,
