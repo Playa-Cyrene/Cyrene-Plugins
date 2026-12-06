@@ -206,6 +206,44 @@ function shotsDir() {
   return dir;
 }
 
+/** 截图留存上限：读屏每 30 秒一张，不封顶的话一天就能堆满磁盘。 */
+const SHOTS_KEEP = 20;
+
+/**
+ * 只留最近 keep 张截图。
+ * protect 传当前待评价的那张——评测还没看图，先别把它删了。
+ */
+function pruneShots(keep = SHOTS_KEEP, protect = "") {
+  try {
+    const dir = shotsDir();
+    const protectName = protect ? path.basename(protect) : "";
+    const items = [];
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".png")) continue;
+      if (name === protectName) continue;
+      const full = path.join(dir, name);
+      let mtime = 0;
+      try {
+        mtime = fs.statSync(full).mtimeMs;
+      } catch {
+        continue;
+      }
+      items.push({ full, mtime });
+    }
+    // 新的排前面；protect 那张已经排除，剩下的从第 keep 张开始删
+    items.sort((a, b) => b.mtime - a.mtime);
+    for (const item of items.slice(Math.max(0, keep - (protectName ? 1 : 0)))) {
+      try {
+        fs.unlinkSync(item.full);
+      } catch {
+        /* 被占用之类，下次再清 */
+      }
+    }
+  } catch {
+    /* 清理失败不影响抓屏 */
+  }
+}
+
 /* ------------------------------------------------------------ 窗口 */
 
 function isAlive() {
@@ -543,8 +581,10 @@ function resizeWindowTo(width, height) {
     }
 
     win.setBounds({ x: Math.round(x), y: Math.round(y), width: w, height: h }, false);
-    // 只更新内存里的位置，不每次都写盘；下次开窗仍落在同一处
+    // 位置也要写盘。调用方 applySize 存的是改尺寸之前的 x/y，
+    // 不补这一下，重开插件就按旧坐标配新尺寸摆——她会跳一下，甚至跑出屏幕。
     cfg = { ...cfg, x: Math.round(x), y: Math.round(y) };
+    saveConfig({ x: cfg.x, y: cfg.y });
 
     // 新尺寸立刻上锁，不等到 160ms 之后——中间的窗口期正是系统能改尺寸的空档
     applySizeGuard(w, h);
@@ -623,7 +663,17 @@ async function rebuildWindow() {
 
 /** 把最新配置推给桌宠窗口和设置面板。 */
 function broadcastConfig() {
-  const payload = { ...cfg };
+  // 设置面板画的是归一化字段（enabled / intervalSec / notify / evaluate），
+  // 直接发 cfg 会把「读屏开着」显示成关，下一次点击还会反过来。
+  // 所以这里连同 watchSummary() 的归一化结果一起发。
+  const watch = watchSummary();
+  const payload = {
+    ...cfg,
+    enabled: watch.enabled,
+    intervalSec: watch.intervalSec,
+    notify: watch.notify,
+    evaluate: watch.evaluate,
+  };
   if (isAlive()) {
     try {
       win.webContents.send(ch("config"), payload);
@@ -1222,15 +1272,20 @@ async function watchOnce({ notify = true, evaluate = null } = {}) {
     evaluate: wantEvaluate,
   };
 
-  // 开着评价就挂一条待办：等到下一轮对话，她必须看图说一句
-  pendingReview = wantEvaluate
+  // 挂待办要同时满足「要评价」和「对话提醒开着」。
+  // 只关掉提醒、留着评价时，这张图不该再被带进对话送去分析。
+  const shouldReview = wantEvaluate && cfg.watchNotify !== false;
+  pendingReview = shouldReview
     ? { path: shot.path, at: Date.now(), asked: (pendingReview && pendingReview.asked ? pendingReview.asked : 0) + 1 }
     : null;
 
   // 抓完先给个反馈，让人知道读屏在工作；这条走气泡，别占聊天窗
   if (wantEvaluate) speakNow({ text: "人家瞄一眼你的屏幕……", ms: 2600, mode: "bubble" });
 
-  log("读屏抓了一张", shot.path, wantEvaluate ? "(等评价)" : "");
+  // 只留最近若干张，待评价的那张先保着
+  pruneShots(SHOTS_KEEP, pendingReview ? pendingReview.path : shot.path);
+
+  log("读屏抓了一张", shot.path, shouldReview ? "(等评价)" : wantEvaluate ? "(只截图，不送对话)" : "");
   return { ok: true, ...lastShot };
 }
 
@@ -1456,7 +1511,7 @@ function buildTools() {
       name: "截一张屏交给昔涟看",
       description:
         "抓一张当前屏幕、存成本地 PNG，并返回文件路径。用户说「让她看看我在干嘛」「看看我屏幕上是什么」「桌宠看看这个」时使用。拿到路径后，必须用 Read 工具读这张图（Read 能看图），再根据画面用 cyrene-pet-live_say 让她说出来；不要凭空猜屏幕内容。",
-      risk: "safe",
+      risk: "fs-write",
       effectKind: "write",
       inputSchema: {
         type: "object",
@@ -1474,6 +1529,8 @@ function buildTools() {
           screenIndex: Number(args && args.screen) || 0,
         });
         if (!shot.ok) return `这次没截成：${shot.message || "原因不明"}`;
+        // 手动抓屏也纳入留存上限，不然按几次就堆一堆
+        pruneShots(SHOTS_KEEP, shot.path);
         return [
           "屏幕截图已经存好：",
           shot.path,
@@ -1488,13 +1545,14 @@ function buildTools() {
       name: "给桌面上的昔涟拍一张自拍",
       description:
         "截取桌宠窗口本身，返回 PNG 路径与不透明像素统计，用来确认 Live2D 模型到底有没有画出来。用户问「桌宠显示正常吗」「她是不是黑屏了」「她人在哪」或需要排查渲染时使用。",
-      risk: "safe",
+      risk: "fs-write",
       effectKind: "write",
       inputSchema: { type: "object", properties: {}, required: [] },
       async execute() {
         if (!isAlive()) return "桌宠窗口现在没开。";
         const shot = await captureSelf();
         if (!shot.ok) return `自拍失败：${shot.message || "原因不明"}`;
+        pruneShots(SHOTS_KEEP, shot.path);
         const lines = [
           `自拍已保存：${shot.path}`,
           `窗口：${shot.width}×${shot.height}`,
@@ -1593,7 +1651,7 @@ function buildTools() {
       name: "控制桌宠的自动读屏",
       description:
         "开关桌面桌宠的自动读屏（定时抓屏并评价）。开着时插件会按间隔截图，并把「要看的图」交给昔涟，由她在对话里 Read 看图、说出评价。不带参数时返回当前读屏状态。用户说「把读屏关掉」「打开读屏」「每十分钟看一眼屏幕」「桌宠别老截屏了」「读屏要出评价」时使用。enabled 总开关；intervalSec 间隔秒数（30–3600）；notify 是否把待评价的图带进下一轮对话；evaluate 是否要求她看图给出评价；grabNow 为 true 时立刻抓一张并进入待评价。",
-      risk: "safe",
+      risk: "fs-write",
       effectKind: "write",
       inputSchema: {
         type: "object",
@@ -1807,8 +1865,9 @@ async function register(ctx) {
         }
 
         // 读屏：有待评价的图就催一次，必须看图说话；否则只留一条普通提醒
+        // 注入前再看一眼对话提醒：中途关掉的话，已经挂着的那张也不再送出去
         const now = Date.now();
-        if (pendingReview && pendingReview.path) {
+        if (pendingReview && pendingReview.path && cfg.watchNotify !== false) {
           const ageMin = Math.max(0, Math.round((now - pendingReview.at) / 60000));
           if (ageMin <= 30) {
             lines.push(
