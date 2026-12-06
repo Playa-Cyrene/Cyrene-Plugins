@@ -58,6 +58,12 @@ const DEFAULT_CONFIG = {
   watchNotify: true,
   /** 抓屏后是否要求昔涟给出评价（她读图说话，说完整条链路才算完） */
   watchEvaluate: true,
+  /**
+   * 截图存放目录。留空 = 插件私有存储下的 shots/。
+   * 填绝对路径（或相对插件目录的路径）可把图放到对话侧 Read 读得到的位置——
+   * project-read-only 档位只允许读工作区，插件私有存储会被拒绝。
+   */
+  shotDir: "",
 
   /* ---------------- 聊天窗口 ---------------- */
   /** 用头顶的聊天窗口承接她的话（关掉就退回单条气泡） */
@@ -101,6 +107,13 @@ let watchTimer = 0;
 let lastShot = null;
 /** 抓了图还没评价的那一条：{ path, at, asked } */
 let pendingReview = null;
+/**
+ * 被新截图顶下来的旧待办：{ path, at, asked }。
+ * 一次 Read 加模型回复可能超过抓屏间隔，pendingReview 会被下一张覆盖；
+ * 旧的这张不能就这么丢了，先记在这里，等它的评价回来时按路径核销。
+ */
+const REVIEW_BACKLOG_MAX = 3;
+const reviewBacklog = [];
 
 function electron() {
   // 延迟到真正要用的时候再解析，加载阶段不碰窗口
@@ -173,6 +186,7 @@ function loadConfig(ctx) {
   next.watchIntervalSec = Math.round(clampNumber(next.watchIntervalSec, 30, 3600, DEFAULT_CONFIG.watchIntervalSec));
   next.watchWidth = Math.round(clampNumber(next.watchWidth, 320, 3840, DEFAULT_CONFIG.watchWidth));
   next.watchHeight = Math.round(clampNumber(next.watchHeight, 200, 2160, DEFAULT_CONFIG.watchHeight));
+  next.shotDir = typeof next.shotDir === "string" ? next.shotDir.trim().slice(0, 400) : "";
   return next;
 }
 
@@ -210,8 +224,15 @@ function dataDir() {
   }
 }
 
+/**
+ * 截图落到哪里。
+ * 默认是插件私有存储下的 shots/；如果配置了 shotDir，就用它——
+ * 有些权限档位（比如 project-read-only）只允许对话侧读工作区，
+ * 私有存储里的图会被 Read 拒掉，这时把目录指到工作区内就能走通。
+ */
 function shotsDir() {
-  const dir = path.join(dataDir(), "shots");
+  const custom = cfg && typeof cfg.shotDir === "string" ? cfg.shotDir.trim() : "";
+  const dir = custom ? (path.isAbsolute(custom) ? custom : path.resolve(ROOT, custom)) : path.join(dataDir(), "shots");
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch {
@@ -1370,9 +1391,24 @@ async function watchOnce({ notify = true, evaluate = null } = {}) {
   // 挂待办要同时满足「要评价」和「对话提醒开着」。
   // 只关掉提醒、留着评价时，这张图不该再被带进对话送去分析。
   const shouldReview = wantEvaluate && cfg.watchNotify !== false;
-  pendingReview = shouldReview
-    ? { path: shot.path, at: Date.now(), asked: (pendingReview && pendingReview.asked ? pendingReview.asked : 0) + 1 }
-    : null;
+  if (shouldReview) {
+    const nextAt = Date.now();
+    // 上一张还没等到评价就被新图顶掉：先收进 backlog，别让它和新的混成一条
+    if (pendingReview && pendingReview.path && pendingReview.path !== shot.path) {
+      if (!reviewBacklog.some((item) => item.path === pendingReview.path)) {
+        reviewBacklog.push(pendingReview);
+        while (reviewBacklog.length > REVIEW_BACKLOG_MAX) reviewBacklog.shift();
+      }
+    }
+    pendingReview = {
+      path: shot.path,
+      at: nextAt,
+      asked: pendingReview && pendingReview.asked ? pendingReview.asked + 1 : 1,
+    };
+  } else {
+    pendingReview = null;
+    reviewBacklog.length = 0;
+  }
 
   // 抓完先给个反馈，让人知道读屏在工作；这条走气泡，别占聊天窗
   if (wantEvaluate) speakNow({ text: "人家瞄一眼你的屏幕……", ms: 2600, mode: "bubble" });
@@ -1384,12 +1420,28 @@ async function watchOnce({ notify = true, evaluate = null } = {}) {
   return { ok: true, ...lastShot };
 }
 
-/** 评价完成后清掉待办，避免同一张图反复催。 */
+/**
+ * 核销「已经真正评价过」的那一张。
+ * 必须带着截图路径来：等待读图和回复的这段时间里，新的抓屏会把 pendingReview 顶掉，
+ * 只看「说出口了」就清当前项，会把别人还没看的新图一起清掉。
+ */
 function clearReview(path) {
-  if (!pendingReview) return;
-  if (path && pendingReview.path !== path) return;
-  log("读屏评价已完成", pendingReview.path);
-  pendingReview = null;
+  const target = String(path || "").trim() || (pendingReview ? pendingReview.path : "");
+  if (!target) return false;
+
+  if (pendingReview && pendingReview.path === target) {
+    log("读屏评价已完成", target);
+    pendingReview = reviewBacklog.length ? reviewBacklog.pop() : null;
+    return true;
+  }
+
+  const idx = reviewBacklog.findIndex((item) => item.path === target);
+  if (idx >= 0) {
+    log("读屏评价已完成（补交）", target);
+    reviewBacklog.splice(idx, 1);
+    return true;
+  }
+  return false;
 }
 
 /** 按配置重排读屏定时器。开关关掉就清空。 */
@@ -1422,9 +1474,12 @@ function watchSummary() {
     notify: cfg.watchNotify !== false,
     evaluate: cfg.watchEvaluate !== false,
     size: `${cfg.watchWidth}×${cfg.watchHeight}`,
+    dir: shotsDir(),
+    customDir: !!cfg.shotDir,
     lastPath: lastShot ? lastShot.path : "",
     lastAt: lastShot ? lastShot.at : 0,
     pending: pendingReview ? pendingReview.path : "",
+    backlog: reviewBacklog.length,
     running: !!watchTimer,
   };
 }
@@ -1543,7 +1598,7 @@ function buildTools() {
       id: "cyrene-pet-live_say",
       name: "让桌面上的昔涟说一句话",
       description:
-        "在桌面桌宠头顶显示一句话。用户说「让她说……」「跟桌面上的昔涟说一声」「让桌宠提醒我」时使用；读屏评价会自动进头顶聊天窗，也用它说出来。text 是要显示的原话，一到两句、别太长；mode 选 chat（头顶聊天窗口，可累积）或 bubble（单条气泡，会自己消失），不填按当前设置走；ms 是气泡停留毫秒数，可不填。",
+        "在桌面桌宠头顶显示一句话。用户说「让她说……」「跟桌面上的昔涟说一声」「让桌宠提醒我」时使用；读屏评价会自动进头顶聊天窗，也用它说出来。text 是要显示的原话，一到两句、别太长；mode 选 chat（头顶聊天窗口，可累积）或 bubble（单条气泡，会自己消失），不填按当前设置走；ms 是气泡停留毫秒数，可不填；shot 是这次评价对应的截图路径——读屏提示里给了路径时原样传进来，只核销这一张，不传就按当前待评价那张算。",
       risk: "safe",
       effectKind: "write",
       inputSchema: {
@@ -1552,6 +1607,7 @@ function buildTools() {
           text: { type: "string", description: "要显示的话（一到两句）" },
           mode: { type: "string", description: "chat / bubble，不填按设置" },
           ms: { type: "number", description: "气泡停留毫秒，可不填" },
+          shot: { type: "string", description: "这次评价对应的截图路径（读屏提示里给的那条）" },
         },
         required: ["text"],
       },
@@ -1565,13 +1621,16 @@ function buildTools() {
         } else if (!win.isVisible()) {
           showWindow();
         }
+        // 这条话对应哪张截图，必须在开口前就定下来：
+        // 等窗口就绪的这段时间里，新的抓屏可能已经把 pendingReview 换成另一张了
+        const reviewTarget = String((args && args.shot) || "").trim() || (pendingReview ? pendingReview.path : "");
         // 读屏评价一律进头顶聊天窗，其它话按参数走
-        const isReview = !!pendingReview;
+        const isReview = !!reviewTarget;
         const wanted = String((args && args.mode) || "auto").toLowerCase();
         const mode = isReview ? "chat" : wanted === "chat" ? "chat" : wanted === "bubble" ? "bubble" : "auto";
         const ok = speakNow({ text: text.slice(0, 600), ms: Number(args && args.ms) || 0, mode });
-        // 说了话就当这一轮的读屏评价已经交付，别一直挂着催
-        if (ok) clearReview();
+        // 只核销这句话真正评价的那一张；别把后来新截的图一起清掉
+        if (ok) clearReview(reviewTarget);
         if (!ok) return "没送到桌宠窗口。";
         return mode === "bubble" ? "已经在她头顶的气泡里显示了。" : "已经显示在头顶的聊天窗里了。";
       },
@@ -1634,7 +1693,8 @@ function buildTools() {
           shot.path,
           `（${shot.width}×${shot.height}，${Math.round(shot.bytes / 1024)} KB）`,
           "",
-          "接下来：用 Read 工具读这个路径看图，再根据看到的画面，用 cyrene-pet-live_say 让她说一句真心的反应。",
+          "接下来：用 Read 工具读这个路径看图，再根据看到的画面，用 cyrene-pet-live_say 让她说一句真心的反应，并把这条路径传给 say 的 shot 参数。",
+          "如果 Read 提示这个路径在工作区外、没有读取权限，就别猜画面：如实说明，并让用户把截图目录换到工作区内（cyrene-pet-live_watch 的 shotDir）。",
         ].join("\n");
       },
     },
@@ -1696,7 +1756,8 @@ function buildTools() {
           }
         }
         lines.push(`模型目录：${path.join(ROOT, "assets", "models", "cyrene")}`);
-        lines.push(`截图目录：${shotsDir()}`);
+        lines.push(`截图目录：${shotsDir()}${cfg.shotDir ? "（自定义）" : "（插件私有存储，工作区外）"}`);
+        lines.push(`运行日志：${path.join(dataDir(), "pet.log")}（上限约 1 MiB）`);
         return lines.join("\n");
       },
     },
@@ -1748,7 +1809,7 @@ function buildTools() {
       id: "cyrene-pet-live_watch",
       name: "控制桌宠的自动读屏",
       description:
-        "开关桌面桌宠的自动读屏（定时抓屏并评价）。开着时插件会按间隔截图，并把「要看的图」交给昔涟，由她在对话里 Read 看图、说出评价。不带参数时返回当前读屏状态。用户说「把读屏关掉」「打开读屏」「每十分钟看一眼屏幕」「桌宠别老截屏了」「读屏要出评价」时使用。enabled 总开关；intervalSec 间隔秒数（30–3600）；notify 是否把待评价的图带进下一轮对话；evaluate 是否要求她看图给出评价；grabNow 为 true 时立刻抓一张并进入待评价。",
+        "开关桌面桌宠的自动读屏（定时抓屏并评价）。开着时插件会按间隔截图，并把「要看的图」交给昔涟，由她在对话里 Read 看图、说出评价。不带参数时返回当前读屏状态。用户说「把读屏关掉」「打开读屏」「每十分钟看一眼屏幕」「桌宠别老截屏了」「读屏要出评价」时使用。enabled 总开关；intervalSec 间隔秒数（30–3600）；notify 是否把待评价的图带进下一轮对话；evaluate 是否要求她看图给出评价；grabNow 为 true 时立刻抓一张并进入待评价；shotDir 指定截图目录（留空恢复插件私有存储）。",
       risk: "fs-write",
       effectKind: "write",
       inputSchema: {
@@ -1760,6 +1821,7 @@ function buildTools() {
           evaluate: { type: "boolean", description: "抓完是否要求昔涟看图给评价" },
           width: { type: "number", description: "截图宽，默认 1280" },
           height: { type: "number", description: "截图高，默认 720" },
+          shotDir: { type: "string", description: "截图存放目录；留空恢复插件私有存储的 shots/" },
           grabNow: { type: "boolean", description: "立刻抓一张，不改其它设置" },
         },
         required: [],
@@ -1775,7 +1837,7 @@ function buildTools() {
             r.path,
             `（${r.width}×${r.height}）`,
             "",
-            "现在用 Read 读这张图，然后用 cyrene-pet-live_say 把你看完的评价说出来。",
+            "现在用 Read 读这张图，然后用 cyrene-pet-live_say 把你看完的评价说出来，shot 参数传上面这个路径。",
           ].join("\n");
         }
 
@@ -1786,6 +1848,7 @@ function buildTools() {
         if (a.intervalSec != null) patch.watchIntervalSec = Math.round(clampNumber(a.intervalSec, 30, 3600, cfg.watchIntervalSec));
         if (a.width != null) patch.watchWidth = Math.round(clampNumber(a.width, 320, 3840, cfg.watchWidth));
         if (a.height != null) patch.watchHeight = Math.round(clampNumber(a.height, 200, 2160, cfg.watchHeight));
+        if (a.shotDir != null) patch.shotDir = String(a.shotDir).trim().slice(0, 400);
 
         if (Object.keys(patch).length) {
           saveConfig(patch);
@@ -1798,10 +1861,12 @@ function buildTools() {
           `自动读屏：${w.enabled ? "开" : "关"}`,
           `间隔：${w.intervalSec} 秒`,
           `抓图尺寸：${w.size}`,
+          `截图目录：${w.dir}${w.customDir ? "（自定义）" : "（插件私有存储，工作区外）"}`,
           `对话提醒：${w.notify ? "开" : "关"}`,
           `看图评价：${w.evaluate ? "开" : "关"}`,
           w.lastPath ? `最近一张：${w.lastPath}` : "最近还没抓过",
           w.pending ? `待评价：${w.pending}` : "没有待评价的图",
+          w.backlog ? `另有 ${w.backlog} 张更早的截图在等补评价` : "",
         ].join("\n");
       },
     },
@@ -1962,6 +2027,13 @@ async function register(ctx) {
         if (isAlive() && win.isVisible()) {
           lines.push(`桌面桌宠 cyrene-pet-live：窗口开着，位于屏幕右下角（${cfg.width}×${cfg.height}）。右键她能打开快捷设置。`);
         }
+        if (cfg.watchEnabled) {
+          lines.push(
+            `读屏截图目录：${shotsDir()}${
+              cfg.shotDir ? "（自定义，对话侧 Read 应按这个路径读）" : "（插件私有存储，可能在工作区外；若 Read 报权限拒绝，请让用户把截图目录换到工作区内，用 cyrene-pet-live_watch 的 shotDir）"
+            }`,
+          );
+        }
 
         // 读屏：有待评价的图就催一次，必须看图说话；否则只留一条普通提醒
         // 注入前再看一眼对话提醒：中途关掉的话，已经挂着的那张也不再送出去
@@ -1972,20 +2044,28 @@ async function register(ctx) {
             lines.push(
               [
                 `【读屏待评价】桌宠 ${ageMin} 分钟前截了一张屏幕：${pendingReview.path}`,
-                `这一轮请务必把这件事做完：先用 Read 读这个路径看图，再用 cyrene-pet-live_say 把你看完的感想说出来（一到两句，具体到画面里的东西，别空泛）。`,
+                `这一轮请务必把这件事做完：先用 Read 读这个路径看图，再用 cyrene-pet-live_say 把你看完的感想说出来（一到两句，具体到画面里的东西，别空泛），并把这张图的路径原样传给 say 的 shot 参数。`,
+                `如果 Read 提示这个路径在工作区外、没有读取权限，别猜画面：如实告诉用户，并请用户把截图目录换到工作区内（cyrene-pet-live_watch 的 shotDir 参数）。`,
                 `如果有别的事要先回，也可以，但别漏掉这张图。`,
               ].join("\n"),
             );
+            if (reviewBacklog.length) {
+              const older = reviewBacklog[reviewBacklog.length - 1];
+              lines.push(
+                `另外还有 ${reviewBacklog.length} 张更早的截图没评价（最新一张：${older.path}）；先处理上面那张，有空再补，补的时候同样把路径传给 shot。`,
+              );
+            }
           } else {
             // 图太旧了，别拿旧画面当现在
             pendingReview = null;
+            reviewBacklog.length = 0;
           }
         } else if (cfg.watchEnabled && cfg.watchNotify && lastShot && lastShot.path && lastShot.at) {
           const ageMin = Math.round((now - lastShot.at) / 60000);
           if (ageMin <= Math.max(30, Math.round(cfg.watchIntervalSec / 60) * 3)) {
             lines.push(
               `桌宠刚截了一张屏幕（${ageMin} 分钟前）：${lastShot.path}。` +
-                `想就画面说一句时，用 Read 读这张图，再用 cyrene-pet-live_say 说出来。`,
+                `想就画面说一句时，用 Read 读这张图，再用 cyrene-pet-live_say 说出来，shot 参数传这个路径。`,
             );
           }
         }
@@ -2069,6 +2149,7 @@ async function unregister() {
   miniLoading = null;
   lastShot = null;
   pendingReview = null;
+  reviewBacklog.length = 0;
   opening = null;
   log("已停用");
 }
