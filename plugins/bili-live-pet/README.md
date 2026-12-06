@@ -48,6 +48,12 @@ node tools/install-to-livehime.cjs
 node tools/install-to-livehime.cjs --apply
 ```
 
+`--apply` 不需要知道直播姬装在哪。要重新拉起它、却装在候选目录之外时，用 `--exe` 指一下：
+
+```bash
+node tools/install-to-livehime.cjs --exe "D:\路径\livehime.exe"
+```
+
 只想看看它读的是哪个配置、有哪些场景：
 
 ```bash

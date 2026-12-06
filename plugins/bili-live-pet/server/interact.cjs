@@ -31,14 +31,23 @@ function clampText(text, maxLen) {
   return s.length > n ? s.slice(0, n) + "…" : s;
 }
 
-/** 同一批配置里 match 可以是字符串或字符串数组 */
+/**
+ * 同一批配置里 match 可以是字符串或字符串数组。
+ *
+ * 返回这一条规则里「最长」的那个命中词：findRule 会拿它跟别的规则比长度，
+ * 如果这里遇到第一个短词就返回，一条同时写了「a」和「abcdef」的规则会自降优先级，
+ * 输给只命中「bc」的另一条规则。
+ */
 function matchAny(haystack, needles) {
   const list = Array.isArray(needles) ? needles : [needles];
+  let best = null;
   for (const n of list) {
-    const k = String(n || "").trim().toLowerCase();
-    if (k && haystack.includes(k)) return String(n);
+    const raw = String(n == null ? "" : n).trim();
+    const k = raw.toLowerCase();
+    if (!k || !haystack.includes(k)) continue;
+    if (!best || k.length > best.length) best = raw;
   }
-  return null;
+  return best;
 }
 
 /* ---------------------------------------------------------- 默认配置 */
@@ -347,12 +356,15 @@ function createInteraction(options = {}) {
       numText: num > 1 ? " ×" + num : "",
     };
 
-    // 大额：特殊表情 + 动作，不受冷却限制
+    // 大额：特殊表情 + 动作，不受冷却限制；
+    // 台词仍归「礼物道谢」开关管——关掉就该整场安静，只留表情和动作
     if (g.bigMinPrice > 0 && price >= g.bigMinPrice) {
       express(g.bigExpression);
       play(g.bigMotion);
-      say(fill(g.bigTemplate, vars), "", 7000, "gift");
-      state.stats.giftThanks += 1;
+      if (g.thanks) {
+        say(fill(g.bigTemplate, vars), "", 7000, "gift");
+        state.stats.giftThanks += 1;
+      }
       state.giftAt.set(uid, now);
       return { ok: true, tier: "big" };
     }

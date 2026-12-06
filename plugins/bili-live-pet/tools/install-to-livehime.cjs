@@ -12,6 +12,7 @@
  *   node install-to-livehime.cjs --apply      # 只改配置，不碰进程
  *   node install-to-livehime.cjs --url http://127.0.0.1:8848/
  *   node install-to-livehime.cjs --wait 180   # 最多等 180 秒
+ *   node install-to-livehime.cjs --exe "D:\\路径\\livehime.exe"   # 装在别处时指定
  */
 "use strict";
 
@@ -29,6 +30,7 @@ function parseArgs(argv) {
     else if (t === "--url") out.url = argv[++i];
     else if (t === "--wait") out.wait = Number(argv[++i]) || 120;
     else if (t === "--name") out.name = argv[++i];
+    else if (t === "--exe") out.exe = argv[++i];
     else if (t === "--help" || t === "-h") out.help = true;
   }
   return out;
@@ -44,6 +46,7 @@ if (args.help) {
   node install-to-livehime.cjs --apply      只改配置，不动进程
   node install-to-livehime.cjs --url <地址> 指定挂件地址（默认 http://127.0.0.1:8848/）
   node install-to-livehime.cjs --wait 180   退出等待上限（秒）
+  node install-to-livehime.cjs --exe <路径> 指定 livehime.exe（装在候选目录之外时用）
 `);
   process.exit(0);
 }
@@ -133,15 +136,37 @@ function applyScene() {
 /* ---------------------------------------------------------- 主流程 */
 
 (async () => {
-  const exe = findLivehimeExe();
   const scene = findSceneFile();
 
-  if (!exe) {
-    console.error("没找到 livehime.exe。用 --help 看说明，或者手动告诉我直播姬装在哪。");
-    process.exit(1);
-  }
   if (!scene) {
     console.error("没找到直播姬的场景集合文件（%LOCALAPPDATA%\\bililive\\User Data\\<uid>\\）。先在直播姬里随便保存一次场景再试。");
+    process.exit(1);
+  }
+
+  // --apply 只改配置、不碰进程：不需要直播姬装在哪，
+  // 装在候选目录之外的用户也不该在这里被提前挡下来
+  if (args.apply) {
+    console.log("场景集合    " + scene);
+    console.log("挂件地址    " + URL);
+    console.log("");
+
+    applyScene();
+
+    console.log("");
+    console.log("配置改好了。下次打开直播姬就能在「Scene 1」里看到「" + SOURCE_NAME + "」。");
+    return;
+  }
+
+  const exe = args.exe ? path.resolve(String(args.exe)) : findLivehimeExe();
+
+  if (!exe) {
+    console.error(
+      "没找到 livehime.exe。装在候选目录之外时，用 --exe 指定它的完整路径；只想先改配置可以加 --apply。",
+    );
+    process.exit(1);
+  }
+  if (!fs.existsSync(exe)) {
+    console.error("这个路径下没有 livehime.exe：" + exe);
     process.exit(1);
   }
 
@@ -149,13 +174,6 @@ function applyScene() {
   console.log("场景集合    " + scene);
   console.log("挂件地址    " + URL);
   console.log("");
-
-  if (args.apply) {
-    applyScene();
-    console.log("");
-    console.log("配置改好了。下次打开直播姬就能在「Scene 1」里看到「" + SOURCE_NAME + "」。");
-    return;
-  }
 
   if (isLivehimeRunning()) {
     console.log("直播姬正在运行，而它以管理员权限启动，脚本没法替你关它。");
