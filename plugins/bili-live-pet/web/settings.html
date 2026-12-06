@@ -141,7 +141,7 @@
     padding:9px 11px;font-size:12px;color:var(--ink-2);max-height:130px;overflow:auto;
     font-family:Consolas,"Courier New",monospace;white-space:pre-wrap;
   }
-  .kw-head,.kw-row{display:grid;grid-template-columns:1.6fr 1fr 1fr 34px;gap:8px;align-items:center}
+  .kw-head,.kw-row{display:grid;grid-template-columns:1.4fr 0.9fr 0.9fr 1.4fr 34px;gap:8px;align-items:center}
   .kw-head{font-size:11.5px;color:var(--ink-3);margin-bottom:5px}
   .kw-row{margin-bottom:6px}
   .kw-row input{padding:6px 8px;font-size:12px}
@@ -313,7 +313,7 @@
     <div class="card">
       <h2>关键词 → 动作</h2>
       <p class="hint">弹幕里出现左边任意一个词，她就播对应动作或表情。同时命中时，匹配更长的优先。</p>
-      <div class="kw-head"><span>关键词（逗号分隔）</span><span>动作</span><span>表情</span><span></span></div>
+      <div class="kw-head"><span>关键词（逗号分隔）</span><span>动作</span><span>表情</span><span>台词（可选）</span><span></span></div>
       <div id="kwList"></div>
       <button class="btn sm" id="btnAddKw" style="margin-top:2px">+ 加一条</button>
       <div class="row" style="margin-top:8px">
@@ -836,17 +836,18 @@ function renderKeywords(list) {
   const box = $("kwList");
   box.innerHTML = "";
   for (const rule of list) {
-    addKeywordRow(rule.match || [], rule.motion || "", rule.expression || "");
+    addKeywordRow(rule.match || [], rule.motion || "", rule.expression || "", rule.reply || "");
   }
 }
 
-function addKeywordRow(match, motion, expression) {
+function addKeywordRow(match, motion, expression, reply) {
   const row = document.createElement("div");
   row.className = "kw-row";
   row.innerHTML =
     `<input type="text" class="kw-m" value="${escapeAttr(Array.isArray(match) ? match.join(", ") : match)}" placeholder="你好, hi">` +
     `<input type="text" class="kw-mo" value="${escapeAttr(motion)}" placeholder="wink">` +
     `<input type="text" class="kw-e" value="${escapeAttr(expression)}" placeholder="星星眼">` +
+    `<input type="text" class="kw-r" value="${escapeAttr(reply)}" placeholder="你好呀♪">` +
     `<button type="button" title="删掉">✕</button>`;
   row.querySelector("button").addEventListener("click", () => row.remove());
   $("kwList").appendChild(row);
@@ -873,8 +874,10 @@ function readKeywords() {
     const item = { match };
     const mo = row.querySelector(".kw-mo").value.trim();
     const ex = row.querySelector(".kw-e").value.trim();
+    const rp = row.querySelector(".kw-r").value.trim();
     if (mo) item.motion = mo;
     if (ex) item.expression = ex;
+    if (rp) item.reply = rp;
     out.push(item);
   }
   return out;

@@ -40,6 +40,8 @@ let model = null;
 
 let personRatio = 0.98;
 let modelZoom = 1;
+/** 整体缩放：窗口大小由直播姬决定，这里把画面内容按倍数放大/缩小 */
+let viewScale = 1;
 let baseY = 0;
 let breatheT = 0;
 
@@ -80,7 +82,7 @@ function refreshDebug() {
   debugEl.textContent = [
     `phase: ${state.phase}`,
     `screen: ${W}x${H}`,
-    `ratio: ${personRatio}  zoom: ${modelZoom}`,
+    `ratio: ${personRatio}  zoom: ${modelZoom}  view: ${viewScale}`,
     `bubbles: ${state.bubbles}`,
     `errors: ${state.errors.length}`,
   ].join("\n");
@@ -94,9 +96,9 @@ function layout() {
   const H = app.screen.height;
   if (!(W > 0 && H > 0)) return;
 
-  // 先按窗口算「自适应铺满」，再乘上手动缩放
+  // 先按窗口算「自适应铺满」，再乘上手动缩放与整体缩放
   const base = Math.min((W * 0.92) / CONTENT.w, (H * personRatio) / CONTENT.h);
-  const scale = base * modelZoom;
+  const scale = base * modelZoom * viewScale;
 
   model.scale.set(scale);
   baseY = H - CONTENT.h * scale - H * 0.012;
@@ -339,8 +341,10 @@ function handleEvent(msg) {
     case "config": {
       const r = Number(msg.personRatio);
       const z = Number(msg.modelZoom);
+      const v = Number(msg.scale);
       if (Number.isFinite(r) && r > 0.1 && r <= 1.2) personRatio = r;
       if (Number.isFinite(z) && z > 0.1 && z <= 3) modelZoom = z;
+      if (Number.isFinite(v) && v >= 0.05 && v <= 5) viewScale = v;
       layout();
       break;
     }
