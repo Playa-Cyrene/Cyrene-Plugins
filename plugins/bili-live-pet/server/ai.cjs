@@ -465,19 +465,64 @@ function createAiEngine(options = {}) {
 
   /* ---------------- HTTP ---------------- */
 
+  /**
+   * 发一次 POST，并把 deadline 留给调用者。
+   *
+   * fetch 只要收到响应头就 resolve 了，真正的 body 是之后才读的：
+   * 服务端先回头、再慢慢吐（或者干脆卡住）时，如果这里就把计时器清掉，
+   * res.json() / res.arrayBuffer() 会无限期等下去，串行的回复队列也跟着堵死。
+   *
+   * 所以返回 { res, finish }：signal 的计时器一直挂到调用者读完 body，
+   * 调用者必须在 finally 里 finish()。
+   */
   async function postJson(url, body, headers, timeoutMs) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(timeoutMs) || 12000));
+    const limitMs = Math.max(1000, Number(timeoutMs) || 12000);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, limitMs);
+
+    let res;
     try {
-      const res = await fetch(url, {
+      res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(headers || {}) },
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      return res;
-    } finally {
+    } catch (e) {
       clearTimeout(timer);
+      throw e;
+    }
+
+    let finished = false;
+    return {
+      res,
+      limitMs,
+      timedOut() {
+        return timedOut;
+      },
+      finish() {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+      },
+    };
+  }
+
+  /** 在 deadline 内读完 body；超时给一句看得懂的话，别只抛 AbortError */
+  async function readBody(handle, label, reader) {
+    try {
+      return await reader(handle.res);
+    } catch (e) {
+      if (handle.timedOut()) {
+        const err = new Error(`${label} 超时：${Math.round(handle.limitMs / 1000)} 秒内没读完响应体`);
+        err.code = "ETIMEDOUT";
+        throw err;
+      }
+      throw e;
     }
   }
 
@@ -498,16 +543,18 @@ function createAiEngine(options = {}) {
    * 直播里宁可多等这一下，也比一句话没声音强。
    */
   async function postJsonRetry(url, body, headers, timeoutMs, label) {
-    const retries = Math.max(0, Math.min(3, Number(cfg.reply.retryOn429) || 1));
+    // 0 是合法配置（完全不重试），不能用 `|| 1` 把它吞掉
+    const rawRetries = Number(cfg.reply.retryOn429);
+    const retries = Number.isFinite(rawRetries) ? Math.max(0, Math.min(3, Math.round(rawRetries))) : 1;
     const waitMs = Math.max(200, Number(cfg.reply.retryWaitMs) || 2000);
 
     let lastErr = null;
     let attempt = 0;
 
     while (attempt <= retries) {
-      let res = null;
+      let handle = null;
       try {
-        res = await postJson(url, body, headers, timeoutMs);
+        handle = await postJson(url, body, headers, timeoutMs);
       } catch (err) {
         lastErr = err;
         // 网络层错误（ECONNRESET / socket hang up / 超时）也值得再试一次
@@ -521,9 +568,12 @@ function createAiEngine(options = {}) {
         continue;
       }
 
+      const res = handle.res;
+
       if (res.status === 429) {
         state.stats.rateLimited += 1;
-        if (attempt >= retries) return res;
+        if (attempt >= retries) return handle;
+        handle.finish();
         attempt += 1;
         log(`${label} 被限流，${waitMs}ms 后重试（第 ${attempt} 次）`);
         await sleep(waitMs);
@@ -533,13 +583,15 @@ function createAiEngine(options = {}) {
       // 5xx 也重试一次，服务端偶发抽风
       if (res.status >= 500 && attempt < retries) {
         state.stats.serverErrorRetried += 1;
+        handle.finish();
         attempt += 1;
         log(`${label} 服务端 ${res.status}，${waitMs}ms 后重试（第 ${attempt} 次）`);
         await sleep(waitMs);
         continue;
       }
 
-      return res;
+      // 交给调用者读 body；它读完要自己 finish()
+      return handle;
     }
 
     throw lastErr || new Error(`${label} 重试后仍然失败`);
@@ -593,15 +645,20 @@ function createAiEngine(options = {}) {
       ...(cfg.llm.extraBody && typeof cfg.llm.extraBody === "object" ? cfg.llm.extraBody : {}),
     };
 
-    const res = await postJsonRetry(url, body, authHeaders(cfg.llm.apiKey), cfg.llm.timeoutMs, "LLM");
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status} ${text.slice(0, 160)}`);
+    const handle = await postJsonRetry(url, body, authHeaders(cfg.llm.apiKey), cfg.llm.timeoutMs, "LLM");
+    try {
+      const res = handle.res;
+      if (!res.ok) {
+        const text = await readBody(handle, "LLM", (r) => r.text()).catch(() => "");
+        throw new Error(`HTTP ${res.status} ${String(text).slice(0, 160)}`);
+      }
+      const data = await readBody(handle, "LLM", (r) => r.json());
+      const content =
+        (data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || "";
+      return cleanLine(content, cfg.reply.maxChars);
+    } finally {
+      handle.finish();
     }
-    const data = await res.json();
-    const content =
-      (data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || "";
-    return cleanLine(content, cfg.reply.maxChars);
   }
 
   /* ---------------- 语音合成 ---------------- */
@@ -617,17 +674,31 @@ function createAiEngine(options = {}) {
   }
 
   /** 从 JSON 响应里挖出音频；挖不到返回 null */
-  async function audioFromJson(data) {
+  async function audioFromJson(data, timeoutMs) {
     if (!data || typeof data !== "object") return null;
 
     const first = Array.isArray(data.data) ? data.data[0] : null;
     const directUrl = (first && (first.url || first.audio_url)) || data.url || data.audio_url;
     if (directUrl) {
-      const res = await fetch(directUrl);
-      if (!res.ok) throw new Error(`音频下载失败 HTTP ${res.status}`);
-      const type = String(res.headers.get("content-type") || "audio/mpeg");
-      const buf = Buffer.from(await res.arrayBuffer());
-      return { buffer: buf, mime: type, ext: extFromMime(type) };
+      // 二次下载也要有 deadline：有些服务只给一个对象存储链接，
+      // 那边卡住时同样会把后面的语音队列全堵死。
+      const limitMs = Math.max(1000, Number(timeoutMs) || 12000);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), limitMs);
+      try {
+        const res = await fetch(directUrl, { signal: controller.signal });
+        if (!res.ok) throw new Error(`音频下载失败 HTTP ${res.status}`);
+        const type = String(res.headers.get("content-type") || "audio/mpeg");
+        const buf = Buffer.from(await res.arrayBuffer());
+        return { buffer: buf, mime: type, ext: extFromMime(type) };
+      } catch (e) {
+        if (e && e.name === "AbortError") {
+          throw new Error(`音频下载超时：${Math.round(limitMs / 1000)} 秒内没下完`);
+        }
+        throw e;
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     const b64 =
@@ -744,13 +815,19 @@ function createAiEngine(options = {}) {
     let best = null;
 
     for (let attempt = 0; attempt <= maxTries; attempt += 1) {
-      const res = await postJsonRetry(url, body, headers, cfg.tts.timeoutMs, "MiMo TTS");
-      if (!res.ok) {
-        const detail = await res.text().catch(() => "");
-        throw new Error(`MiMo TTS HTTP ${res.status} ${detail.slice(0, 160)}`);
+      const handle = await postJsonRetry(url, body, headers, cfg.tts.timeoutMs, "MiMo TTS");
+      let data;
+      try {
+        const res = handle.res;
+        if (!res.ok) {
+          const detail = await readBody(handle, "MiMo TTS", (r) => r.text()).catch(() => "");
+          throw new Error(`MiMo TTS HTTP ${res.status} ${String(detail).slice(0, 160)}`);
+        }
+        data = await readBody(handle, "MiMo TTS", (r) => r.json()).catch(() => null);
+      } finally {
+        handle.finish();
       }
 
-      const data = await res.json().catch(() => null);
       const b64 =
         (data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.audio
           ? data.choices[0].message.audio.data
@@ -839,26 +916,31 @@ function createAiEngine(options = {}) {
       ...(cfg.tts.extraBody && typeof cfg.tts.extraBody === "object" ? cfg.tts.extraBody : {}),
     };
 
-    const res = await postJson(url, body, authHeaders(cfg.tts.apiKey), cfg.tts.timeoutMs);
-    if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status} ${detail.slice(0, 160)}`);
-    }
+    const handle = await postJson(url, body, authHeaders(cfg.tts.apiKey), cfg.tts.timeoutMs);
+    try {
+      const res = handle.res;
+      if (!res.ok) {
+        const detail = await readBody(handle, "TTS", (r) => r.text()).catch(() => "");
+        throw new Error(`HTTP ${res.status} ${String(detail).slice(0, 160)}`);
+      }
 
-    const type = String(res.headers.get("content-type") || "");
-    if (type.includes("json")) {
-      const data = await res.json().catch(() => null);
-      const found = await audioFromJson(data);
-      if (!found) throw new Error("TTS 返回了 JSON，但里面没有 url 或 base64 音频");
-      const { id, ext } = rememberAudio(found.buffer, found.mime, found.ext);
-      return { id, ext, bytes: found.buffer.length };
-    }
+      const type = String(res.headers.get("content-type") || "");
+      if (type.includes("json")) {
+        const data = await readBody(handle, "TTS", (r) => r.json()).catch(() => null);
+        const found = await audioFromJson(data, cfg.tts.timeoutMs);
+        if (!found) throw new Error("TTS 返回了 JSON，但里面没有 url 或 base64 音频");
+        const { id, ext } = rememberAudio(found.buffer, found.mime, found.ext);
+        return { id, ext, bytes: found.buffer.length };
+      }
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (!buf.length) throw new Error("TTS 返回了空音频");
-    const ext = extFromMime(type || `audio/${cfg.tts.format || "mpeg"}`);
-    const { id } = rememberAudio(buf, type || "audio/mpeg", ext);
-    return { id, ext, bytes: buf.length };
+      const buf = Buffer.from(await readBody(handle, "TTS", (r) => r.arrayBuffer()));
+      if (!buf.length) throw new Error("TTS 返回了空音频");
+      const ext = extFromMime(type || `audio/${cfg.tts.format || "mpeg"}`);
+      const { id } = rememberAudio(buf, type || "audio/mpeg", ext);
+      return { id, ext, bytes: buf.length };
+    } finally {
+      handle.finish();
+    }
   }
 
   /* ---------------- 一条龙 ---------------- */

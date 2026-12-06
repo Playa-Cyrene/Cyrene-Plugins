@@ -124,17 +124,16 @@ function normalize(conf) {
     blockKeywords: Array.isArray(c.blockKeywords)
       ? c.blockKeywords.map((x) => String(x || "").trim()).filter(Boolean)
       : DEFAULTS.blockKeywords,
-    keywords:
-      Array.isArray(c.keywords) && c.keywords.length
-        ? c.keywords
-            .filter((r) => r && (Array.isArray(r.match) ? r.match.length : r.match))
-            .map((r) => ({
-              match: Array.isArray(r.match) ? r.match : [r.match],
-              motion: r.motion ? String(r.motion) : "",
-              expression: r.expression ? String(r.expression) : "",
-              reply: r.reply ? String(r.reply) : "",
-            }))
-        : DEFAULTS.keywords,
+    keywords: Array.isArray(c.keywords)
+      ? c.keywords
+          .filter((r) => r && (Array.isArray(r.match) ? r.match.length : r.match))
+          .map((r) => ({
+            match: Array.isArray(r.match) ? r.match : [r.match],
+            motion: r.motion ? String(r.motion) : "",
+            expression: r.expression ? String(r.expression) : "",
+            reply: r.reply ? String(r.reply) : "",
+          }))
+      : DEFAULTS.keywords,
     keywordReplyEnabled: c.keywordReplyEnabled === true,
 
     welcome: {

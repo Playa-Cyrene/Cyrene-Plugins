@@ -54,13 +54,14 @@ function splitPackets(buf) {
   return out;
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, signal) {
   const res = await fetch(url, {
     headers: {
       "User-Agent": UA,
       Referer: REFERER,
       Accept: "application/json",
     },
+    signal,
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
@@ -85,6 +86,8 @@ function startDanmakuBridge(opts = {}) {
   let retryTimer = null;
   let retry = 0;
   let realRoomId = 0;
+  /** 停用/换房时把还没回来的 HTTP 请求一起掐掉 */
+  const inflight = new AbortController();
 
   function status(state, detail) {
     if (typeof opts.onStatus === "function") {
@@ -102,7 +105,10 @@ function startDanmakuBridge(opts = {}) {
   }
 
   async function resolveRoom() {
-    const init = await fetchJson(`https://api.live.bilibili.com/room/v1/Room/room_init?id=${roomInput}`);
+    const init = await fetchJson(
+      `https://api.live.bilibili.com/room/v1/Room/room_init?id=${roomInput}`,
+      inflight.signal,
+    );
     if (init.code !== 0 || !init.data || !init.data.room_id) {
       throw new Error(`房间号解析失败：${init.message || init.code}`);
     }
@@ -254,11 +260,19 @@ function startDanmakuBridge(opts = {}) {
 
     status("connecting", retry > 0 ? `第 ${retry} 次重连` : "");
 
-    realRoomId = realRoomId || (await resolveRoom());
+    if (!realRoomId) {
+      realRoomId = await resolveRoom();
+      // 解析房间号可能要好几百毫秒，这期间可能已经被停用/换房了
+      if (stopped) return;
+    }
 
     const info = await fetchJson(
       `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=${realRoomId}&type=0`,
+      inflight.signal,
     );
+    // 请求回来之后、建连接之前再确认一次：否则 stop() 时 ws 还是空的，
+    // 关不掉任何东西，但续体会照样把 WebSocket 建起来。
+    if (stopped) return;
     if (info.code !== 0 || !info.data) {
       throw new Error(`拿弹幕服务器失败：${info.message || info.code}`);
     }
@@ -270,13 +284,16 @@ function startDanmakuBridge(opts = {}) {
     const wsUrl = `wss://${host.host}:${host.wss_port}/sub`;
     log("连接弹幕服务器", wsUrl, "房间", realRoomId);
 
-    ws = new WebSocket(wsUrl);
-    ws.binaryType = "arraybuffer";
+    if (stopped) return;
+
+    const socket = new WebSocket(wsUrl);
+    ws = socket;
+    socket.binaryType = "arraybuffer";
 
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("弹幕服务器连接超时")), 12000);
 
-      ws.addEventListener("open", () => {
+      socket.addEventListener("open", () => {
         clearTimeout(timer);
         const auth = {
           uid: 0,
@@ -287,7 +304,7 @@ function startDanmakuBridge(opts = {}) {
           key: token,
         };
         try {
-          ws.send(encodePacket(OP_AUTH, JSON.stringify(auth)));
+          socket.send(encodePacket(OP_AUTH, JSON.stringify(auth)));
         } catch (e) {
           reject(e);
           return;
@@ -297,7 +314,7 @@ function startDanmakuBridge(opts = {}) {
         if (hbTimer) clearInterval(hbTimer);
         hbTimer = setInterval(() => {
           try {
-            if (ws && ws.readyState === 1) ws.send(encodePacket(OP_HEARTBEAT, "[object Object]"));
+            if (socket.readyState === 1) socket.send(encodePacket(OP_HEARTBEAT, "[object Object]"));
           } catch {
             /* 忽略 */
           }
@@ -306,22 +323,32 @@ function startDanmakuBridge(opts = {}) {
         resolve();
       });
 
-      ws.addEventListener("error", () => {
+      socket.addEventListener("error", () => {
         clearTimeout(timer);
         reject(new Error("弹幕服务器连接失败"));
       });
 
-      ws.addEventListener("close", () => {
+      socket.addEventListener("close", () => {
         clearTimeout(timer);
         reject(new Error("弹幕服务器提前关闭"));
       });
     });
 
+    // 认证握手期间被停用：这条连接不该再留下来收事件
+    if (stopped) {
+      try {
+        socket.close();
+      } catch {
+        /* 忽略 */
+      }
+      return;
+    }
+
     status("online", `房间 ${realRoomId}`);
 
     let authOk = false;
 
-    ws.addEventListener("message", (ev) => {
+    socket.addEventListener("message", (ev) => {
       let buf;
       try {
         if (ev.data instanceof ArrayBuffer) buf = Buffer.from(ev.data);
@@ -351,7 +378,7 @@ function startDanmakuBridge(opts = {}) {
       }
     });
 
-    ws.addEventListener("close", () => {
+    socket.addEventListener("close", () => {
       if (hbTimer) {
         clearInterval(hbTimer);
         hbTimer = null;
@@ -374,7 +401,10 @@ function startDanmakuBridge(opts = {}) {
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = setTimeout(() => {
       retryTimer = null;
+      // 定时器醒来时可能已经被 stop 掉了
+      if (stopped) return;
       connect().catch((e) => {
+        if (stopped) return;
         log("弹幕桥连接失败", e && e.message ? e.message : String(e));
         scheduleRetry();
       });
@@ -382,6 +412,8 @@ function startDanmakuBridge(opts = {}) {
   }
 
   connect().catch((e) => {
+    // stop() 会 abort 在途请求，这条报错不该在停用后再播一次「连接失败」
+    if (stopped) return;
     log("弹幕桥连接失败", e && e.message ? e.message : String(e));
     status("failed", e && e.message ? e.message : String(e));
     scheduleRetry();
@@ -393,6 +425,12 @@ function startDanmakuBridge(opts = {}) {
     },
     stop() {
       stopped = true;
+      // 先掐在途 HTTP：房间号解析 / getDanmuInfo 卡住时，光把 ws 关掉是不够的
+      try {
+        inflight.abort();
+      } catch {
+        /* 忽略 */
+      }
       if (hbTimer) clearInterval(hbTimer);
       if (retryTimer) clearTimeout(retryTimer);
       try {
