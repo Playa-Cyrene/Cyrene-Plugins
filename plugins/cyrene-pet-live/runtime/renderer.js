@@ -80,6 +80,17 @@ let modelReady = false;
 const pendingCommands = [];
 const PENDING_COMMANDS_MAX = 24;
 
+/**
+ * 宿主推过来的配置有没有到手。
+ *
+ * 聊天窗和语音的开关都在配置里，没等到就回放指令，这一句会按默认的
+ * 「聊天窗开、语音关」执行；用户明明关了聊天窗，工具却回报说过了。
+ * 所以回放要等配置，等不到也要有个上限，不能把调用方卡死。
+ */
+let configApplied = false;
+let flushTimer = 0;
+const CONFIG_GRACE_MS = 1500;
+
 /* ---- 聊天窗 / 语音的运行态，等宿主推配置过来再更新 ---- */
 let chatEnabled = true;
 let chatHoldSec = 24;
@@ -443,9 +454,33 @@ function runOrQueue(fn) {
   pendingCommands.push(fn);
 }
 
-/** 模型 ready（或确定起不来）后，把这段窗口期攒下的指令按顺序执行一遍。 */
-function flushPendingCommands() {
+/** 模型侧可用了（或确定起不来）：之后新来的指令不再排队。 */
+function markModelReady() {
   modelReady = true;
+  flushPendingCommands();
+}
+
+/**
+ * 模型 ready（或确定起不来）后，把这段窗口期攒下的指令按顺序执行一遍。
+ *
+ * 配置没到就先等等——它决定这条指令是进聊天窗还是气泡、要不要朗读。
+ * CONFIG_GRACE_MS 内还没等到，就照常回放，别让调用方一直等着。
+ */
+function flushPendingCommands(force = false) {
+  if (!modelReady) return;
+  if (!configApplied && !force) {
+    if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushTimer = 0;
+        flushPendingCommands(true);
+      }, CONFIG_GRACE_MS);
+    }
+    return;
+  }
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = 0;
+  }
   while (pendingCommands.length) {
     const fn = pendingCommands.shift();
     try {
@@ -498,6 +533,10 @@ function applyConfig(payload) {
     chat: chatEnabled,
     voice: voiceEnabled,
   });
+
+  // 配置到手：窗口期攒下的指令现在可以按用户真正的开关回放了
+  configApplied = true;
+  flushPendingCommands();
 }
 
 /**
@@ -539,17 +578,17 @@ async function boot() {
   if (typeof PIXI === "undefined") {
     hint("PIXI 没加载起来，检查 assets/vendor 里的三个 js", true);
     // 模型没有也能显示气泡：把排队的指令放出去，别让调用方白等
-    flushPendingCommands();
+    markModelReady();
     return;
   }
   if (!PIXI.live2d || !PIXI.live2d.Live2DModel) {
     hint("Live2D 运行库没注册成功，检查 cubism4.min.js 与 live2dcubismcore.min.js 的加载顺序", true);
-    flushPendingCommands();
+    markModelReady();
     return;
   }
   if (typeof Live2DCubismCore === "undefined") {
     hint("Cubism Core 没加载，模型解析不了", true);
-    flushPendingCommands();
+    markModelReady();
     return;
   }
 
@@ -579,7 +618,7 @@ async function boot() {
   } catch (e) {
     hint("模型没读出来：" + (e && e.message ? e.message : String(e)), true);
     mark("model-error", String(e && e.stack ? e.stack : e).slice(0, 400));
-    flushPendingCommands();
+    markModelReady();
     return;
   }
 
@@ -609,7 +648,7 @@ async function boot() {
   PET.log("模型就绪", Math.round(model.width), "x", Math.round(model.height));
 
   // 监听器在 bindHostMessages() 里早就挂上了；这里把窗口期攒的指令放出来
-  flushPendingCommands();
+  markModelReady();
 
   // 告诉宿主「我准备好了」，请它把当前配置推一遍
   try {
@@ -628,9 +667,19 @@ async function boot() {
 // 监听器必须早于 boot()：窗口在模型解码前就已经能收到主进程的消息
 bindHostMessages();
 bindInput();
+
+// 先跟宿主握手要配置，再开始解码模型。
+// 模型解码可能要好几百毫秒甚至更久，这期间配置就能落地；
+// 放到模型就绪之后再要，启动期排队的 say 会先用默认开关执行一遍。
+try {
+  PET.ready();
+} catch {
+  /* 忽略 */
+}
+
 boot().catch((e) => {
   hint("启动失败：" + (e && e.message ? e.message : String(e)), true);
   PET.log("boot 失败", String(e && e.stack ? e.stack : e));
   // boot 中途抛错时也要把排队的指令放出去，否则调用方会一直等到超时
-  flushPendingCommands();
+  markModelReady();
 });

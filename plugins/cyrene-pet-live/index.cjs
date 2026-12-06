@@ -245,6 +245,14 @@ function shotsDir() {
 const SHOTS_KEEP = 20;
 
 /**
+ * 本插件自己生成的截图名：screen-<时间戳>.png / self-<时间戳>.png。
+ *
+ * shotDir 可以指向工作区里已有的目录（见 shotsDir 注释），那边还躺着项目自己的图，
+ * 所以清理时必须认名字，不能见 .png 就当自己的。
+ */
+const SHOT_NAME_RE = /^(screen|self)-.+\.png$/i;
+
+/**
  * 只留最近 keep 张截图。
  * protect 传当前待评价的那张——评测还没看图，先别把它删了。
  */
@@ -254,7 +262,8 @@ function pruneShots(keep = SHOTS_KEEP, protect = "") {
     const protectName = protect ? path.basename(protect) : "";
     const items = [];
     for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith(".png")) continue;
+      // 不是本插件生成的图就不碰：删别人的项目图是不可逆的
+      if (!SHOT_NAME_RE.test(name)) continue;
       if (name === protectName) continue;
       const full = path.join(dir, name);
       let mtime = 0;
@@ -764,18 +773,30 @@ async function rebuildWindow() {
   return created;
 }
 
+/**
+ * 一份完整的运行快照：配置 + 尺寸 + 读屏 + 语音 + 窗口状态。
+ *
+ * 设置面板靠 alive / visible / version 判断桌宠在不在，
+ * 广播、get-config、update-config 三处必须给同一份东西，
+ * 少一个字段面板就会显示成「没开」或「存在但隐藏」。
+ */
+function configSnapshot() {
+  return {
+    ...cfg,
+    ...sizeSummary(),
+    ...watchSummary(),
+    ...voiceSummary(),
+    alive: isAlive(),
+    visible: isAlive() && win.isVisible(),
+    version: PLUGIN_VERSION,
+  };
+}
+
 /** 推给面板的那一份配置：读屏字段用归一化名字，和设置界面画的一致。 */
 function configPayload() {
   // 设置面板画的是归一化字段（enabled / intervalSec / notify / evaluate），
   // 直接发 cfg 会把「读屏开着」显示成关，下一次点击还会反过来。
-  const watch = watchSummary();
-  return {
-    ...cfg,
-    enabled: watch.enabled,
-    intervalSec: watch.intervalSec,
-    notify: watch.notify,
-    evaluate: watch.evaluate,
-  };
+  return configSnapshot();
 }
 
 /** 把最新配置推给桌宠窗口、设置面板和右键快捷面板。 */
@@ -934,15 +955,7 @@ function installIpc(ctx) {
       }
     };
 
-  addInvoke("get-config", () => ({
-    ...cfg,
-    ...sizeSummary(),
-    ...watchSummary(),
-    ...voiceSummary(),
-    alive: isAlive(),
-    version: PLUGIN_VERSION,
-    visible: isAlive() && win.isVisible(),
-  }));
+  addInvoke("get-config", () => configSnapshot());
 
   addInvoke("update-config", (_event, patch) => {
     if (!patch || typeof patch !== "object") return { ok: false, message: "patch 不是对象" };
@@ -998,14 +1011,8 @@ function installIpc(ctx) {
 
     return {
       ok: true,
-      config: {
-        ...cfg,
-        ...sizeSummary(),
-        ...watchSummary(),
-        ...voiceSummary(),
-        alive: isAlive(),
-        version: PLUGIN_VERSION,
-      },
+      // 和广播用同一份快照：面板拿到 update 的返回值时也能看到 visible
+      config: configSnapshot(),
     };
   });
 
