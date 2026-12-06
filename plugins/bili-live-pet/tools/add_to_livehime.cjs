@@ -1,0 +1,246 @@
+/**
+ * 往直播姬「常规模式」的场景集合里加昔涟挂件。
+ *
+ * 直播姬有两套场景配置：
+ *   - User Data/<uid>/untitledv2.json                  旧格式，常规模式不读
+ *   - User Data/<uid>/Scene Collection/*.json          实际在用的（support_group_collection.json）
+ *
+ * 这里改的是后者。
+ *
+ * 用法:
+ *   node add_to_livehime.cjs                 # 用默认地址加到当前场景
+ *   node add_to_livehime.cjs --url http://127.0.0.1:8848/
+ *   node add_to_livehime.cjs --list          # 只列出场景，不改
+ */
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+/* ---------------------------------------------------------- 参数 */
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const t = argv[i];
+    if (t === "--url") out.url = argv[++i];
+    else if (t === "--name") out.name = argv[++i];
+    else if (t === "--list") out.list = true;
+    else if (t === "--scene") out.scene = argv[++i];
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv.slice(2));
+const URL = args.url || "http://127.0.0.1:8848/";
+const SOURCE_NAME = args.name || "昔涟挂件";
+const CANVAS_W = 1920;
+const CANVAS_H = 1080;
+
+/* ---------------------------------------------------------- 定位文件 */
+
+function findSceneCollection() {
+  const base = path.join(process.env.LOCALAPPDATA || "", "bililive", "User Data");
+  if (!fs.existsSync(base)) return null;
+
+  const candidates = [];
+  for (const uid of fs.readdirSync(base)) {
+    const scDir = path.join(base, uid, "Scene Collection");
+    if (!fs.existsSync(scDir)) continue;
+    for (const f of fs.readdirSync(scDir)) {
+      if (!f.toLowerCase().endsWith(".json")) continue;
+      const p = path.join(scDir, f);
+      try {
+        const st = fs.statSync(p);
+        candidates.push({ path: p, mtime: st.mtimeMs, size: st.size });
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.mtime - a.mtime);
+  return candidates[0] || null;
+}
+
+const found = findSceneCollection();
+if (!found) {
+  console.error("没找到直播姬的场景集合文件（%LOCALAPPDATA%\\bililive\\User Data\\<uid>\\Scene Collection\\）");
+  process.exit(1);
+}
+
+const abs = found.path;
+console.log("场景集合: " + abs);
+
+const data = JSON.parse(fs.readFileSync(abs, "utf8"));
+
+/* ---------------------------------------------------------- 只列出 */
+
+if (args.list) {
+  console.log("");
+  console.log("current_scene = " + data.current_scene);
+  console.log("场景列表:");
+  for (const s of data.scene_order || []) {
+    const def = data.sources.find((x) => x && x.name === s.name && x.id === "scene");
+    const n = def && def.settings && Array.isArray(def.settings.items) ? def.settings.items.length : 0;
+    const mark = s.name === data.current_scene ? "  <== 当前" : "";
+    console.log(`  ${s.name}  (${n} 个源)${mark}`);
+  }
+  console.log("");
+  console.log("非场景源:");
+  for (const s of data.sources) {
+    if (!s || s.id === "scene") continue;
+    console.log(`  ${s.name}  [${s.id}]`);
+  }
+  process.exit(0);
+}
+
+/* ---------------------------------------------------------- 选场景 */
+
+const targetSceneName = args.scene || data.current_scene;
+if (!targetSceneName) {
+  console.error("没有当前场景");
+  process.exit(1);
+}
+
+const scene = data.sources.find((s) => s && s.name === targetSceneName && s.id === "scene");
+if (!scene) {
+  console.error("找不到场景定义: " + targetSceneName);
+  process.exit(1);
+}
+if (!scene.settings) scene.settings = {};
+if (!Array.isArray(scene.settings.items)) scene.settings.items = [];
+
+console.log("目标场景: " + targetSceneName + "（现有 " + scene.settings.items.length + " 个源）");
+
+/* ---------------------------------------------------------- 找/建浏览器源 */
+
+let src = data.sources.find((s) => s && s.id === "browser_source" && s.name === SOURCE_NAME);
+const existed = !!src;
+
+if (src) {
+  src.settings = src.settings || {};
+  src.settings.url = URL;
+  src.settings.set_url = URL;
+  src.settings.is_local_file = false;
+  // 顺手扶正这两个开关：服务中途重启时，切一次场景就能重新加载页面，
+  // 不然 CEF 撞上空门会一直白屏。
+  src.settings.shutdown = true;
+  src.settings.restart_when_active = true;
+  console.log("已有同名源，更新地址与刷新策略");
+} else {
+  src = {
+    prev_ver: 536870916,
+    name: SOURCE_NAME,
+    uuid: crypto.randomUUID(),
+    id: "browser_source",
+    versioned_id: "browser_source",
+    settings: {
+      url: URL,
+      set_url: URL,
+      is_local_file: false,
+      is_plugin: false,
+      width: CANVAS_W,
+      height: CANVAS_H,
+      css: "",
+      fps: 30,
+      fps_custom: false,
+      shutdown: true,
+      restart_when_active: true,
+      reroute_audio: false,
+      webpage_control_level: 0,
+      refresh_when_close_page: false,
+    },
+    mixers: 0,
+    sync: 0,
+    flags: 0,
+    volume: 1.0,
+    balance: 0.5,
+    enabled: true,
+    muted: false,
+    "push-to-mute": false,
+    "push-to-mute-delay": 0,
+    "push-to-talk": false,
+    "push-to-talk-delay": 0,
+    hotkeys: { "ObsBrowser.Refresh": [] },
+    deinterlace_mode: 0,
+    deinterlace_field_order: 0,
+    monitoring_type: 0,
+    canvas_uuid: "6c69626f-6273-4c00-9d88-c5136d61696e",
+    private_settings: {},
+  };
+  data.sources.push(src);
+  console.log("新增浏览器源: " + SOURCE_NAME + "  uuid=" + src.uuid);
+}
+
+/* ---------------------------------------------------------- 挂到场景 */
+
+const inScene = scene.settings.items.some((it) => it && it.source_uuid === src.uuid);
+
+if (inScene) {
+  console.log("场景里已经有它了，跳过");
+} else {
+  const nextId = Number(scene.settings.id_counter || 0) + 1;
+  scene.settings.id_counter = nextId;
+
+  scene.settings.items.push({
+    name: src.name,
+    source_uuid: src.uuid,
+    visible: true,
+    locked: false,
+    rot: 0.0,
+    scale_ref: { x: CANVAS_W, y: CANVAS_H },
+    align: 5,
+    bounds_type: 1,
+    bounds_align: 0,
+    bounds_crop: false,
+    crop_left: 0,
+    crop_top: 0,
+    crop_right: 0,
+    crop_bottom: 0,
+    id: nextId,
+    group_item_backup: false,
+    pos: { x: 0.0, y: 0.0 },
+    pos_rel: { x: -1.0, y: -1.0 },
+    scale: { x: 1.0, y: 1.0 },
+    scale_rel: { x: 1.0, y: 1.0 },
+    bounds: { x: CANVAS_W, y: CANVAS_H },
+    bounds_rel: { x: 0.0, y: 0.0 },
+    scale_filter: "disable",
+    blend_method: "default",
+    blend_type: "normal",
+    show_transition: { duration: 0 },
+    hide_transition: { duration: 0 },
+    private_settings: {},
+  });
+  console.log(`已挂到场景「${targetSceneName}」，item id=${nextId}（放在最上层）`);
+}
+
+/* ---------------------------------------------------------- 备份 + 原子写 */
+
+const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+const backup = abs + ".bak-cyrene-" + stamp;
+fs.copyFileSync(abs, backup);
+console.log("备份: " + backup);
+
+const tmp = abs + ".tmp-cyrene";
+fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
+fs.renameSync(tmp, abs);
+
+console.log("写入完成: " + abs);
+console.log(
+  JSON.stringify(
+    {
+      existed,
+      sourceName: SOURCE_NAME,
+      url: URL,
+      scene: targetSceneName,
+      uuid: src.uuid,
+      itemCount: scene.settings.items.length,
+      totalSources: data.sources.length,
+    },
+    null,
+    2,
+  ),
+);

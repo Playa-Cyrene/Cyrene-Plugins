@@ -1,0 +1,408 @@
+/**
+ * 昔涟 · B 站直播弹幕桥（可选）
+ *
+ * 走的是网页端公开的弹幕长连接，匿名身份（uid=0），只要直播间号就能连。
+ * 不登录、不碰 Cookie、不写任何东西到 B 站账号。
+ *
+ * 协议要点：
+ *   包头 16 字节 —— 4 总长 / 2 头长 / 2 协议版本 / 4 操作码 / 4 序号
+ *   协议版本 0、1 是明文 JSON；2 是 zlib；3 是 brotli
+ *   操作码 5 = 消息，7 = 认证，2 = 心跳，8 = 认证回执，3 = 人气值
+ *
+ * 失败只会让这个模块自己停掉，挂件本身照常显示。
+ */
+"use strict";
+
+const zlib = require("node:zlib");
+
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const REFERER = "https://live.bilibili.com/";
+
+const OP_HEARTBEAT = 2;
+const OP_HEARTBEAT_REPLY = 3;
+const OP_MESSAGE = 5;
+const OP_AUTH = 7;
+const OP_AUTH_REPLY = 8;
+
+function encodePacket(op, body, ver = 1) {
+  const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ""), "utf8");
+  const buf = Buffer.alloc(16 + payload.length);
+  buf.writeInt32BE(16 + payload.length, 0);
+  buf.writeInt16BE(16, 4);
+  buf.writeInt16BE(ver, 6);
+  buf.writeInt32BE(op, 8);
+  buf.writeInt32BE(1, 12);
+  payload.copy(buf, 16);
+  return buf;
+}
+
+/** 拆一帧里可能并排的多条包 */
+function splitPackets(buf) {
+  const out = [];
+  let offset = 0;
+  while (offset + 16 <= buf.length) {
+    const total = buf.readInt32BE(offset);
+    if (total < 16 || offset + total > buf.length) break;
+    const headerLen = buf.readInt16BE(offset + 4);
+    const ver = buf.readInt16BE(offset + 6);
+    const op = buf.readInt32BE(offset + 8);
+    const body = buf.subarray(offset + headerLen, offset + total);
+    out.push({ op, ver, body });
+    offset += total;
+  }
+  return out;
+}
+
+async function fetchJson(url) {
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": UA,
+      Referer: REFERER,
+      Accept: "application/json",
+    },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+/**
+ * 开一条弹幕连接。
+ *
+ * @param {object} opts
+ * @param {number} opts.roomId      直播间号（短号或真实号都行）
+ * @param {(e:object)=>void} opts.onDanmaku
+ * @param {(e:object)=>void} opts.onGift
+ * @param {(e:object)=>void} opts.onSuperChat
+ * @param {(e:object)=>void} opts.onStatus  状态回报，交给上层显示
+ */
+function startDanmakuBridge(opts = {}) {
+  const roomInput = Number(opts.roomId) || 0;
+  const log = typeof opts.log === "function" ? opts.log : () => {};
+  let stopped = false;
+  let ws = null;
+  let hbTimer = null;
+  let retryTimer = null;
+  let retry = 0;
+  let realRoomId = 0;
+
+  function status(state, detail) {
+    if (typeof opts.onStatus === "function") {
+      try {
+        opts.onStatus({ state, roomId: roomInput, realRoomId, detail: detail || "" });
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  if (!roomInput) {
+    status("idle", "没配房间号，弹幕桥不启动");
+    return { stop() {}, get roomId() { return 0; } };
+  }
+
+  async function resolveRoom() {
+    const init = await fetchJson(`https://api.live.bilibili.com/room/v1/Room/room_init?id=${roomInput}`);
+    if (init.code !== 0 || !init.data || !init.data.room_id) {
+      throw new Error(`房间号解析失败：${init.message || init.code}`);
+    }
+    return Number(init.data.room_id);
+  }
+
+  function parseBody(packet) {
+    // 明文
+    if (packet.ver === 0 || packet.ver === 1) {
+      return [packet.body.toString("utf8")];
+    }
+    // zlib
+    if (packet.ver === 2) {
+      const raw = zlib.inflateSync(packet.body).toString("utf8");
+      return [raw];
+    }
+    // brotli
+    if (packet.ver === 3) {
+      const raw = zlib.brotliDecompressSync(packet.body).toString("utf8");
+      return [raw];
+    }
+    return [];
+  }
+
+  /** 解出来的明文可能又是一串包，递归拆 */
+  function handlePayloadText(text) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    // 多条 JSON 直接连在一起时（极少见），按 }{ 切开兜一层
+    const pieces = trimmed.includes("}{") ? trimmed.replace(/\}\{/g, "}\u0000{").split("\u0000") : [trimmed];
+
+    for (const piece of pieces) {
+      let msg;
+      try {
+        msg = JSON.parse(piece);
+      } catch {
+        continue;
+      }
+      dispatch(msg);
+    }
+  }
+
+  function dispatch(msg) {
+    const cmd = String(msg.cmd || "");
+
+    if (cmd.startsWith("DANMU_MSG")) {
+      const info = msg.info || [];
+      const text = info[1];
+      const user = info[2] && info[2][1];
+      const uid = info[2] && info[2][0];
+      if (typeof text === "string" && text.trim()) {
+        try {
+          opts.onDanmaku &&
+            opts.onDanmaku({
+              text: text.trim(),
+              user: String(user || "观众"),
+              uid: Number(uid) || 0,
+              at: Date.now(),
+            });
+        } catch (e) {
+          log("处理弹幕出错", e && e.message ? e.message : String(e));
+        }
+      }
+      return;
+    }
+
+    if (cmd === "SEND_GIFT") {
+      const d = msg.data || {};
+      try {
+        opts.onGift &&
+          opts.onGift({
+            user: String(d.uname || "观众"),
+            giftName: String(d.giftName || "礼物"),
+            num: Number(d.num) || 1,
+            price: Number(d.total_coin) || Number(d.coin_type === "gold" ? d.price * (d.num || 1) : 0) || 0,
+            at: Date.now(),
+          });
+      } catch (e) {
+        log("处理礼物出错", e && e.message ? e.message : String(e));
+      }
+      return;
+    }
+
+    if (cmd.startsWith("SUPER_CHAT_MESSAGE")) {
+      const d = msg.data || {};
+      try {
+        opts.onSuperChat &&
+          opts.onSuperChat({
+            user: String((d.user_info && d.user_info.uname) || "观众"),
+            text: String(d.message || "").trim(),
+            price: Number(d.price) || 0,
+            at: Date.now(),
+          });
+      } catch (e) {
+        log("处理醒目留言出错", e && e.message ? e.message : String(e));
+      }
+      return;
+    }
+
+    /* 进场 / 关注：msg_type 1 = 进场，2 = 关注 */
+    if (cmd.startsWith("INTERACT_WORD")) {
+      const d = msg.data || (Array.isArray(msg.info) ? msg.info[0] && msg.info[0][0] : null) || {};
+      const type = Number(d.msg_type || 0);
+      const user = String(d.uname || d.username || (Array.isArray(msg.info) && msg.info[1]) || "观众");
+      try {
+        if (type === 2) {
+          opts.onFollow && opts.onFollow({ user, at: Date.now() });
+        } else if (type === 1) {
+          opts.onEnter && opts.onEnter({ user, uid: Number(d.uid) || 0, at: Date.now() });
+        }
+      } catch (e) {
+        log("处理进场出错", e && e.message ? e.message : String(e));
+      }
+      return;
+    }
+
+    /* 上舰：guard_level 1 总督 / 2 提督 / 3 舰长 */
+    if (cmd.startsWith("GUARD_BUY")) {
+      const d = msg.data || {};
+      try {
+        opts.onGuard &&
+          opts.onGuard({
+            user: String(d.username || d.uname || "观众"),
+            guardLevel: Number(d.guard_level) || 3,
+            num: Number(d.num) || 1,
+            at: Date.now(),
+          });
+      } catch (e) {
+        log("处理上舰出错", e && e.message ? e.message : String(e));
+      }
+      return;
+    }
+
+    /* 点赞 */
+    if (cmd.startsWith("LIKE_INFO_V3_CLICK")) {
+      const d = msg.data || {};
+      try {
+        opts.onLike && opts.onLike({ user: String(d.uname || "观众"), at: Date.now() });
+      } catch (e) {
+        log("处理点赞出错", e && e.message ? e.message : String(e));
+      }
+      return;
+    }
+  }
+
+  async function connect() {
+    if (stopped) return;
+
+    status("connecting", retry > 0 ? `第 ${retry} 次重连` : "");
+
+    realRoomId = realRoomId || (await resolveRoom());
+
+    const info = await fetchJson(
+      `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=${realRoomId}&type=0`,
+    );
+    if (info.code !== 0 || !info.data) {
+      throw new Error(`拿弹幕服务器失败：${info.message || info.code}`);
+    }
+    const token = info.data.token;
+    const hosts = Array.isArray(info.data.host_list) ? info.data.host_list : [];
+    if (!hosts.length) throw new Error("没有可用的弹幕服务器");
+
+    const host = hosts[0];
+    const wsUrl = `wss://${host.host}:${host.wss_port}/sub`;
+    log("连接弹幕服务器", wsUrl, "房间", realRoomId);
+
+    ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("弹幕服务器连接超时")), 12000);
+
+      ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        const auth = {
+          uid: 0,
+          roomid: realRoomId,
+          protover: 3,
+          platform: "web",
+          type: 2,
+          key: token,
+        };
+        try {
+          ws.send(encodePacket(OP_AUTH, JSON.stringify(auth)));
+        } catch (e) {
+          reject(e);
+          return;
+        }
+
+        // 心跳：30 秒一次
+        if (hbTimer) clearInterval(hbTimer);
+        hbTimer = setInterval(() => {
+          try {
+            if (ws && ws.readyState === 1) ws.send(encodePacket(OP_HEARTBEAT, "[object Object]"));
+          } catch {
+            /* 忽略 */
+          }
+        }, 30000);
+
+        resolve();
+      });
+
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new Error("弹幕服务器连接失败"));
+      });
+
+      ws.addEventListener("close", () => {
+        clearTimeout(timer);
+        reject(new Error("弹幕服务器提前关闭"));
+      });
+    });
+
+    status("online", `房间 ${realRoomId}`);
+
+    let authOk = false;
+
+    ws.addEventListener("message", (ev) => {
+      let buf;
+      try {
+        if (ev.data instanceof ArrayBuffer) buf = Buffer.from(ev.data);
+        else buf = Buffer.from(ev.data);
+      } catch {
+        return;
+      }
+
+      for (const packet of splitPackets(buf)) {
+        if (packet.op === OP_AUTH_REPLY) {
+          authOk = true;
+          retry = 0;
+          status("online", "弹幕已接入");
+          continue;
+        }
+        if (packet.op === OP_HEARTBEAT_REPLY) continue;
+        if (packet.op !== OP_MESSAGE) continue;
+
+        let texts = [];
+        try {
+          texts = parseBody(packet);
+        } catch (e) {
+          log("解包失败", e && e.message ? e.message : String(e));
+          continue;
+        }
+        for (const text of texts) handlePayloadText(text);
+      }
+    });
+
+    ws.addEventListener("close", () => {
+      if (hbTimer) {
+        clearInterval(hbTimer);
+        hbTimer = null;
+      }
+      if (stopped) return;
+      status("offline", authOk ? "连接断开，准备重连" : "认证前就断了");
+      scheduleRetry();
+    });
+  }
+
+  function scheduleRetry() {
+    if (stopped) return;
+    retry += 1;
+    if (retry > 8) {
+      status("failed", "重连次数用完了，弹幕桥停了");
+      return;
+    }
+    const wait = Math.min(60000, 3000 * retry);
+    status("retrying", `${Math.round(wait / 1000)} 秒后再试`);
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect().catch((e) => {
+        log("弹幕桥连接失败", e && e.message ? e.message : String(e));
+        scheduleRetry();
+      });
+    }, wait);
+  }
+
+  connect().catch((e) => {
+    log("弹幕桥连接失败", e && e.message ? e.message : String(e));
+    status("failed", e && e.message ? e.message : String(e));
+    scheduleRetry();
+  });
+
+  return {
+    get roomId() {
+      return realRoomId || roomInput;
+    },
+    stop() {
+      stopped = true;
+      if (hbTimer) clearInterval(hbTimer);
+      if (retryTimer) clearTimeout(retryTimer);
+      try {
+        if (ws) ws.close();
+      } catch {
+        /* 忽略 */
+      }
+      ws = null;
+    },
+  };
+}
+
+module.exports = { startDanmakuBridge };

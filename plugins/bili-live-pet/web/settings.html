@@ -1,0 +1,1188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>昔涟 · 直播姬挂件设置</title>
+<style>
+  :root{
+    --pink:#ff8fb8;
+    --pink-soft:#ffe6ef;
+    --pink-line:#ffd0e0;
+    --ink:#4a3b44;
+    --ink-2:#8a7683;
+    --ink-3:#b5a3ad;
+    --bg:#fffafc;
+    --card:#ffffff;
+    --ok:#3fae72;
+    --warn:#e0a23c;
+    --bad:#e05a5a;
+    --shadow:0 6px 24px rgba(255,143,184,.10);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{
+    font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+    background:
+      radial-gradient(1200px 500px at 88% -12%, #ffeef5 0%, transparent 60%),
+      radial-gradient(900px 420px at -8% 108%, #fff2f8 0%, transparent 60%),
+      var(--bg);
+    color:var(--ink);font-size:13.5px;line-height:1.65;
+    -webkit-font-smoothing:antialiased;
+  }
+
+  /* ---------- 自绘标题栏 ---------- */
+  .titlebar{
+    position:sticky;top:0;z-index:30;
+    display:flex;align-items:center;gap:10px;
+    padding:0 8px 0 16px;height:46px;
+    background:linear-gradient(180deg,#fff6fa,#fffafc);
+    border-bottom:1px solid var(--pink-line);
+    -webkit-app-region:drag;
+  }
+  .titlebar .dot{width:9px;height:9px;border-radius:50%;background:var(--pink);box-shadow:0 0 0 3px var(--pink-soft)}
+  .titlebar h1{font-size:13.5px;font-weight:700;margin:0;letter-spacing:.2px}
+  .titlebar .spacer{flex:1}
+  .titlebar .winbtns{display:flex;gap:2px;-webkit-app-region:no-drag}
+  .titlebar button{
+    width:34px;height:30px;border:0;border-radius:8px;background:transparent;
+    color:var(--ink-2);cursor:pointer;font-size:14px;line-height:1;
+  }
+  .titlebar button:hover{background:var(--pink-soft);color:var(--pink)}
+  .titlebar button.close:hover{background:#ffe3e3;color:var(--bad)}
+
+  /* ---------- 布局 ---------- */
+  .wrap{max-width:900px;margin:0 auto;padding:18px 18px 90px}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+  .tabs button{
+    border:1px solid var(--pink-line);background:#fff;color:var(--ink-2);
+    padding:7px 14px;border-radius:999px;cursor:pointer;font-size:13px;
+    transition:.15s;
+  }
+  .tabs button:hover{border-color:var(--pink);color:var(--pink)}
+  .tabs button.on{background:var(--pink);border-color:var(--pink);color:#fff;font-weight:600;box-shadow:0 4px 14px rgba(255,143,184,.32)}
+
+  .panel{display:none}
+  .panel.on{display:block}
+
+  .card{
+    background:var(--card);border:1px solid var(--pink-line);border-radius:16px;
+    padding:16px 18px;margin-bottom:14px;box-shadow:var(--shadow);
+  }
+  .card h2{
+    font-size:13px;font-weight:700;margin:0 0 4px;display:flex;align-items:center;gap:8px;
+  }
+  .card h2::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--pink)}
+  .card .hint{color:var(--ink-3);font-size:12px;margin:0 0 12px}
+
+  .row{display:flex;align-items:center;gap:12px;padding:7px 0;flex-wrap:wrap}
+  .row + .row{border-top:1px dashed #f6e7ee}
+  .row label.k{flex:0 0 132px;color:var(--ink-2);font-size:13px}
+  .row .v{flex:1;min-width:180px}
+  .row .tip{flex:0 0 100%;color:var(--ink-3);font-size:11.5px;padding-left:132px}
+
+  input[type=text],input[type=password],input[type=number],select,textarea{
+    width:100%;padding:8px 10px;border:1px solid var(--pink-line);border-radius:10px;
+    background:#fffdfe;color:var(--ink);font-family:inherit;font-size:13px;outline:none;
+    transition:.15s;
+  }
+  input:focus,select:focus,textarea:focus{border-color:var(--pink);box-shadow:0 0 0 3px var(--pink-soft)}
+  textarea{resize:vertical;min-height:66px;line-height:1.6}
+  input[type=range]{width:100%;accent-color:var(--pink)}
+
+  .switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer;user-select:none}
+  .switch input{display:none}
+  .switch .track{
+    width:42px;height:24px;border-radius:999px;background:#f0dfe7;position:relative;transition:.18s;
+  }
+  .switch .track::after{
+    content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;
+    background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.18);transition:.18s;
+  }
+  .switch input:checked + .track{background:var(--pink)}
+  .switch input:checked + .track::after{left:21px}
+  .switch .lab{font-size:13px;color:var(--ink-2)}
+
+  button.btn{
+    border:1px solid var(--pink-line);background:#fff;color:var(--ink);
+    padding:8px 16px;border-radius:10px;cursor:pointer;font-size:13px;font-family:inherit;
+    transition:.15s;
+  }
+  button.btn:hover{border-color:var(--pink);color:var(--pink)}
+  button.btn.primary{background:var(--pink);border-color:var(--pink);color:#fff;font-weight:600}
+  button.btn.primary:hover{filter:brightness(1.04)}
+  button.btn:disabled{opacity:.55;cursor:not-allowed}
+  button.btn.sm{padding:5px 11px;font-size:12px}
+
+  .bar{
+    position:fixed;left:0;right:0;bottom:0;z-index:20;
+    display:flex;align-items:center;gap:10px;justify-content:flex-end;
+    padding:11px 18px;background:linear-gradient(180deg,rgba(255,250,252,.4),#fffafc 42%);
+    border-top:1px solid var(--pink-line);
+  }
+  .bar .status{flex:1;font-size:12.5px;color:var(--ink-3)}
+  .bar .status.ok{color:var(--ok)}
+  .bar .status.warn{color:var(--warn)}
+  .bar .status.bad{color:var(--bad)}
+
+  .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font-size:11.5px}
+  .pill.on{background:#e8f7ee;color:var(--ok)}
+  .pill.off{background:#f5eef2;color:var(--ink-3)}
+  .pill.bad{background:#fdecec;color:var(--bad)}
+
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:600px){.grid2{grid-template-columns:1fr}}
+
+  .kv{display:flex;gap:8px;font-size:12.5px;color:var(--ink-2);padding:3px 0}
+  .kv b{color:var(--ink);font-weight:600}
+
+  .log{
+    background:#fff7fb;border:1px solid var(--pink-line);border-radius:10px;
+    padding:9px 11px;font-size:12px;color:var(--ink-2);max-height:130px;overflow:auto;
+    font-family:Consolas,"Courier New",monospace;white-space:pre-wrap;
+  }
+  .kw-head,.kw-row{display:grid;grid-template-columns:1.6fr 1fr 1fr 34px;gap:8px;align-items:center}
+  .kw-head{font-size:11.5px;color:var(--ink-3);margin-bottom:5px}
+  .kw-row{margin-bottom:6px}
+  .kw-row input{padding:6px 8px;font-size:12px}
+  .kw-row button{
+    border:0;background:#fff0f5;color:var(--pink);border-radius:8px;cursor:pointer;
+    height:30px;font-size:15px;line-height:1;
+  }
+  .kw-row button:hover{background:#ffe1ec}
+  audio{width:100%;margin-top:8px}
+</style>
+</head>
+<body>
+
+<div class="titlebar">
+  <span class="dot"></span>
+  <h1>昔涟 · 直播姬挂件设置</h1>
+  <span class="spacer"></span>
+  <div class="winbtns">
+    <button id="wmin" title="最小化">—</button>
+    <button id="wclose" class="close" title="关闭">✕</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="tabs" id="tabs">
+    <button data-tab="basic" class="on">基本</button>
+    <button data-tab="danmaku">弹幕</button>
+    <button data-tab="ai">AI 互动</button>
+    <button data-tab="tts">语音</button>
+    <button data-tab="status">状态</button>
+  </div>
+
+  <!-- ================= 基本 ================= -->
+  <div class="panel on" data-panel="basic">
+    <div class="card">
+      <h2>画面</h2>
+      <p class="hint">影响直播姬里那个人偶的大小和位置。改完点保存，画面会自己刷新。</p>
+
+      <div class="row">
+        <label class="k">人偶高度占比</label>
+        <div class="v">
+          <input type="range" id="personRatio" min="30" max="120" step="1">
+          <div class="kv"><span>当前 <b id="personRatioVal">98%</b></span></div>
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="k">模型缩放</label>
+        <div class="v">
+          <input type="range" id="modelZoom" min="30" max="250" step="1">
+          <div class="kv"><span>当前 <b id="modelZoomVal">100%</b></span></div>
+        </div>
+        <div class="tip">只在人偶本体上缩放，不改变她在画面里的居中和底边位置。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">气泡停留</label>
+        <div class="v">
+          <input type="number" id="bubbleMs" min="1000" max="30000" step="500">
+        </div>
+        <div class="tip">毫秒。默认 6000，念得长的话可以调高。</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>服务</h2>
+      <p class="hint">挂在 127.0.0.1 上，外面连不进来。</p>
+
+      <div class="row">
+        <label class="k">端口</label>
+        <div class="v"><input type="number" id="port" min="1024" max="65535" step="1"></div>
+        <div class="tip">被占用时会自动往后找。直播姬里填的地址要跟着改。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">启用时自动起服务</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="autoStart"><span class="track"></span><span class="lab">插件一启用就把挂件跑起来</span></label>
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="k">挂件地址</label>
+        <div class="v">
+          <div class="kv"><b id="baseUrl">-</b></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
+          <button class="btn sm" id="btnCopyUrl">复制地址</button>
+          <button class="btn sm" id="btnOpenPreview">在浏览器里看</button>
+          <button class="btn sm" id="btnReloadPage">让画面重新加载</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 弹幕 ================= -->
+  <div class="panel" data-panel="danmaku">
+    <div class="card">
+      <h2>连接</h2>
+      <p class="hint">走 B 站网页端公开的弹幕长连接，匿名只读，不碰你的账号。</p>
+
+      <div class="row">
+        <label class="k">接弹幕</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="dmEnabled"><span class="track"></span><span class="lab" id="dmEnabledLab">关</span></label>
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="k">直播间号</label>
+        <div class="v"><input type="text" id="dmRoom" placeholder="例如 12345，短号也行"></div>
+      </div>
+
+      <div class="row">
+        <label class="k">气泡带昵称</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="dmShowName"><span class="track"></span><span class="lab">念的时候带上观众名</span></label>
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="k">欢迎新观众</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="dmWelcome"><span class="track"></span><span class="lab">进场时说一句</span></label>
+        </div>
+        <div class="tip">人多的时候一直欢迎会很吵，默认关。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">欢迎文案</label>
+        <div class="v"><input type="text" id="dmWelcomeTpl" placeholder="欢迎 {user} 来到直播间"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>防刷屏</h2>
+      <p class="hint">真直播间的密度和测试完全不同，这里默认就设了闸。</p>
+
+      <div class="row">
+        <label class="k">全局最小间隔</label>
+        <div class="v"><input type="number" id="dmMinGap" min="0" max="30000" step="100"></div>
+        <div class="tip">毫秒。两条之间至少隔这么久，被拦下的不念但关键词仍会触发动作。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">同一个人冷却</label>
+        <div class="v"><input type="number" id="dmUserCd" min="0" max="600" step="1"></div>
+        <div class="tip">秒。同一位观众多久内只念一条。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">复读去重</label>
+        <div class="v"><input type="number" id="dmDedupe" min="0" max="600" step="1"></div>
+        <div class="tip">秒。相同内容多久内不重复念。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">单条长度上限</label>
+        <div class="v"><input type="number" id="dmMaxLen" min="8" max="400" step="1"></div>
+        <div class="tip">字。超长的截断，念不完的弹幕听着很累。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">屏蔽词</label>
+        <div class="v"><input type="text" id="dmBlock" placeholder="逗号分隔，例如：广告, 加群"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>关键词 → 动作</h2>
+      <p class="hint">弹幕里出现左边任意一个词，她就播对应动作或表情。同时命中时，匹配更长的优先。</p>
+      <div class="kw-head"><span>关键词（逗号分隔）</span><span>动作</span><span>表情</span><span></span></div>
+      <div id="kwList"></div>
+      <button class="btn sm" id="btnAddKw" style="margin-top:2px">+ 加一条</button>
+      <div class="row" style="margin-top:8px">
+        <label class="k">改念规则台词</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="kwReply"><span class="track"></span><span class="lab">命中关键词时念规则里的台词</span></label>
+        </div>
+        <div class="tip">关掉就照念观众原话，只是顺带做动作。</div>
+      </div>
+      <div class="tip" style="padding-left:0">
+        动作可填：start / reset / wink / cute / smile / sway / random，或 <code>组名:序号</code>。
+        表情可填：表情回正 / 墨镜 / 问号 / 闪耀 / 星星眼 / 圈圈眼 / 开心眼 / 拽秋千1 / 拽秋千2 / 拽秋千回正 / 开 / 关。
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>礼物 / 上舰 / 醒目留言</h2>
+
+      <div class="row">
+        <label class="k">礼物道谢</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="giftThanks"><span class="track"></span><span class="lab">收到礼物念一句</span></label>
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">礼物文案</label>
+        <div class="v"><input type="text" id="giftTpl" placeholder="谢谢 {user} 的 {gift}{numText}"></div>
+      </div>
+      <div class="row">
+        <label class="k">大额门槛</label>
+        <div class="v"><input type="number" id="giftBig" min="0" step="100"></div>
+        <div class="tip">多少钱以上算大额，会换特殊表情。</div>
+      </div>
+      <div class="row">
+        <label class="k">大额文案</label>
+        <div class="v"><input type="text" id="giftBigTpl"></div>
+      </div>
+      <div class="row">
+        <label class="k">播动作门槛</label>
+        <div class="v"><input type="number" id="giftMotionMin" min="0" step="10"></div>
+        <div class="tip">多少钱以上的礼物顺带做个动作，只念不打折。</div>
+      </div>
+      <div class="row">
+        <label class="k">礼物冷却</label>
+        <div class="v"><input type="number" id="giftUserCd" min="0" max="600" step="1"></div>
+        <div class="tip">秒。同一个人连刷时只谢一次，免得刷屏。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">上舰互动</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="guardOn"><span class="track"></span><span class="lab">上舰时道谢</span></label>
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">上舰文案</label>
+        <div class="v"><input type="text" id="guardTpl" placeholder="谢谢 {user} 的{level}！"></div>
+      </div>
+
+      <div class="row">
+        <label class="k">醒目留言</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="scOn"><span class="track"></span><span class="lab">念 SC 内容</span></label>
+        </div>
+      </div>
+      <div class="row">
+        <label class="k">SC 停留</label>
+        <div class="v"><input type="number" id="scMs" min="1000" max="60000" step="500"></div>
+        <div class="tip">毫秒。SC 一般比普通弹幕长，停留给足。</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= AI ================= -->
+  <div class="panel" data-panel="ai">
+    <div class="card">
+      <h2>开关</h2>
+      <p class="hint">开了之后，她会用模型现编一句回观众，而不是照念弹幕原文。关掉就回到模板文案。</p>
+      <div class="row">
+        <label class="k">AI 互动</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="aiEnabled"><span class="track"></span><span class="lab" id="aiEnabledLab">关</span></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>模型接口</h2>
+      <p class="hint">按 OpenAI 兼容格式调用。MiMo 的地址是 https://api.xiaomimimo.com/v1。</p>
+
+      <div class="row">
+        <label class="k">接口地址</label>
+        <div class="v"><input type="text" id="llmBase"></div>
+      </div>
+      <div class="row">
+        <label class="k">API Key</label>
+        <div class="v"><input type="password" id="llmKey" placeholder="留空则保持原值"></div>
+        <div class="tip" id="llmKeyTip"></div>
+      </div>
+      <div class="row">
+        <label class="k">模型名</label>
+        <div class="v"><input type="text" id="llmModel"></div>
+      </div>
+      <div class="row">
+        <label class="k">温度</label>
+        <div class="v"><input type="number" id="llmTemp" min="0" max="2" step="0.1"></div>
+        <div class="tip">越高越活泼，越低越稳。0.9 比较像随口接话。</div>
+      </div>
+      <div class="row">
+        <label class="k">最大输出</label>
+        <div class="v"><input type="number" id="llmMaxTokens" min="16" max="800" step="8"></div>
+        <div class="tip">token 数。直播里越少越快，80 够说一句。</div>
+      </div>
+      <div class="row">
+        <label class="k">超时</label>
+        <div class="v"><input type="number" id="llmTimeout" min="1000" max="60000" step="500"></div>
+        <div class="tip">毫秒。超时就退回模板文案。</div>
+      </div>
+      <div class="row">
+        <label class="k">人格提示</label>
+        <div class="v"><textarea id="llmPersona" placeholder="留空用内置的主播人格"></textarea></div>
+        <div class="tip">只写给这个模型看，不参与宿主对话。</div>
+      </div>
+      <div class="row">
+        <label class="k">请求附加参数</label>
+        <div class="v"><input type="text" id="llmExtra" placeholder='例如 {"thinking":{"type":"disabled"}}'></div>
+        <div class="tip">JSON。MiMo 关掉思考能省 1 秒多。</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>回的节奏</h2>
+
+      <div class="row">
+        <label class="k">接哪些事件</label>
+        <div class="v" style="display:flex;gap:14px;flex-wrap:wrap">
+          <label class="switch"><input type="checkbox" id="kDanmaku"><span class="track"></span><span class="lab">弹幕</span></label>
+          <label class="switch"><input type="checkbox" id="kGift"><span class="track"></span><span class="lab">礼物</span></label>
+          <label class="switch"><input type="checkbox" id="kGuard"><span class="track"></span><span class="lab">上舰</span></label>
+          <label class="switch"><input type="checkbox" id="kSC"><span class="track"></span><span class="lab">醒目留言</span></label>
+          <label class="switch"><input type="checkbox" id="kEnter"><span class="track"></span><span class="lab">进场</span></label>
+        </div>
+        <div class="tip">进场人多会吵，默认不接。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">带上下文</label>
+        <div class="v" style="display:flex;gap:14px;flex-wrap:wrap">
+          <label class="switch"><input type="checkbox" id="cDanmaku"><span class="track"></span><span class="lab">弹幕</span></label>
+          <label class="switch"><input type="checkbox" id="cGift"><span class="track"></span><span class="lab">礼物</span></label>
+          <label class="switch"><input type="checkbox" id="cGuard"><span class="track"></span><span class="lab">上舰</span></label>
+          <label class="switch"><input type="checkbox" id="cSC"><span class="track"></span><span class="lab">醒目留言</span></label>
+        </div>
+        <div class="tip">礼物/上舰建议别带，实测会把上一条弹幕的事一起答进来。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">一句最多</label>
+        <div class="v"><input type="number" id="maxChars" min="8" max="200" step="2"></div>
+        <div class="tip">字。超了会截断在标点处。</div>
+      </div>
+      <div class="row">
+        <label class="k">两次最少间隔</label>
+        <div class="v"><input type="number" id="minGap" min="0" max="10000" step="100"></div>
+        <div class="tip">毫秒。</div>
+      </div>
+      <div class="row">
+        <label class="k">排队上限</label>
+        <div class="v"><input type="number" id="queueMax" min="1" max="50" step="1"></div>
+        <div class="tip">同时来了很多条时，队列最多攒几条。满了优先丢普通弹幕。</div>
+      </div>
+      <div class="row">
+        <label class="k">带几条上下文</label>
+        <div class="v"><input type="number" id="contextLines" min="0" max="20" step="1"></div>
+      </div>
+      <div class="row">
+        <label class="k">撞限流重试</label>
+        <div class="v"><input type="number" id="retryOn429" min="0" max="3" step="1"></div>
+        <div class="tip">次。同一时间挤太多条会被 429 挡回，重试一两次通常就过。</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= TTS ================= -->
+  <div class="panel" data-panel="tts">
+    <div class="card">
+      <h2>语音</h2>
+      <p class="hint">说出来的话交给 TTS 合成。不开就只有气泡，没有声音。</p>
+
+      <div class="row">
+        <label class="k">开语音</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="ttsEnabled"><span class="track"></span><span class="lab" id="ttsEnabledLab">关</span></label>
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="k">协议</label>
+        <div class="v">
+          <select id="ttsProtocol">
+            <option value="mimo">MiMo 原生（chat/completions + 音色克隆）</option>
+            <option value="openai">OpenAI 兼容（audio/speech）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="k">接口地址</label>
+        <div class="v"><input type="text" id="ttsBase"></div>
+      </div>
+      <div class="row">
+        <label class="k">API Key</label>
+        <div class="v"><input type="password" id="ttsKey" placeholder="留空则保持原值"></div>
+        <div class="tip" id="ttsKeyTip"></div>
+      </div>
+      <div class="row">
+        <label class="k">路径</label>
+        <div class="v"><input type="text" id="ttsPath"></div>
+        <div class="tip">MiMo 填 /chat/completions；OpenAI 兼容填 /audio/speech。</div>
+      </div>
+      <div class="row">
+        <label class="k">模型</label>
+        <div class="v"><input type="text" id="ttsModel"></div>
+        <div class="tip">MiMo：mimo-v2.5-tts-voiceclone（克隆）/ mimo-v2.5-tts（普通）/ mimo-v2.5-tts-voicedesign（按描述设计）。</div>
+      </div>
+      <div class="row">
+        <label class="k">输出格式</label>
+        <div class="v"><input type="text" id="ttsFormat"></div>
+        <div class="tip">MiMo 只出 wav。</div>
+      </div>
+      <div class="row">
+        <label class="k">超时</label>
+        <div class="v"><input type="number" id="ttsTimeout" min="1000" max="180000" step="1000"></div>
+        <div class="tip">毫秒。长参考音频会慢，给足。</div>
+      </div>
+      <div class="row">
+        <label class="k">语速</label>
+        <div class="v"><input type="number" id="ttsSpeed" min="0.5" max="2" step="0.05"></div>
+        <div class="tip">1 = 原速。只对支持这个参数的接口有效。</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>音色</h2>
+      <p class="hint">MiMo 用一段参考音频克隆音色。mp3 也行，但 mp3 没法自动截短——整段都会传上去，慢一些。</p>
+
+      <div class="row">
+        <label class="k">参考音频</label>
+        <div class="v"><input type="text" id="voicePath" placeholder="绝对路径，或相对插件目录的相对路径"></div>
+        <div class="tip" id="voiceFileTip"></div>
+      </div>
+
+      <div class="row">
+        <label class="k">最长留几秒</label>
+        <div class="v"><input type="number" id="voiceRefMaxSec" min="0" max="120" step="1"></div>
+        <div class="tip">只对 WAV 有效。0 = 不截短，原样发送。实测 5 秒最省时（约 1.5 秒合成），整段 27MB mp3 要 15 秒上下。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">音色描述</label>
+        <div class="v"><textarea id="stylePrompt" placeholder="描述说话的感觉，会作为 messages 里前一条 user 发过去"></textarea></div>
+        <div class="tip">写得越具体越像。留空就不带描述。</div>
+      </div>
+
+      <div class="row">
+        <label class="k">压掉长静音</label>
+        <div class="v">
+          <label class="switch"><input type="checkbox" id="trimSilence"><span class="track"></span><span class="lab">把中间 1-4 秒的空白压短</span></label>
+        </div>
+        <div class="tip">实测同一句话能拖到 19 秒，中间全是空白。压完节奏正常。</div>
+      </div>
+      <div class="row">
+        <label class="k">静音保留</label>
+        <div class="v"><input type="number" id="silenceKeep" min="0" max="2000" step="20"></div>
+        <div class="tip">毫秒。压完后留多长停顿，220 听着自然。</div>
+      </div>
+      <div class="row">
+        <label class="k">起压门槛</label>
+        <div class="v"><input type="number" id="silenceMin" min="0" max="5000" step="20"></div>
+        <div class="tip">毫秒。多长的静音才值得压，短于这个不动（换气不该掐掉）。</div>
+      </div>
+      <div class="row">
+        <label class="k">时长兜底</label>
+        <div class="v"><input type="number" id="maxDurationRatio" min="0" max="10" step="0.1"></div>
+        <div class="tip">音频超过「这句话该有长度」多少倍就重试一次。0 = 不检查。用长参考音频时容易偏长，建议 0。</div>
+      </div>
+      <div class="row">
+        <label class="k">超长重试</label>
+        <div class="v"><input type="number" id="retryOnTooLong" min="0" max="2" step="1"></div>
+        <div class="tip">次。只有「时长兜底」不是 0 时才有意义。</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>试听</h2>
+      <p class="hint">先保存再试听，试的是当前保存后的配置。</p>
+      <div class="row">
+        <label class="k">说一句</label>
+        <div class="v"><input type="text" id="testText" value="欢迎来到直播间，人家等你好久啦♪"></div>
+      </div>
+      <div class="row">
+        <label class="k"></label>
+        <div class="v" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn primary" id="btnTestVoice">合成并播放</button>
+          <span class="status" id="testStatus" style="font-size:12.5px;color:var(--ink-3)"></span>
+        </div>
+      </div>
+      <audio id="testAudio" controls style="display:none"></audio>
+    </div>
+  </div>
+
+  <!-- ================= 状态 ================= -->
+  <div class="panel" data-panel="status">
+    <div class="card">
+      <h2>运行状态</h2>
+      <div id="statusBox"></div>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn sm" id="btnRefreshStatus">刷新</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>互动统计</h2>
+      <div id="statsBox"></div>
+    </div>
+
+    <div class="card">
+      <h2>最近日志</h2>
+      <div class="log" id="logBox">（这里会显示本页的操作记录）</div>
+    </div>
+  </div>
+</div>
+
+<div class="bar">
+  <div class="status" id="barStatus"></div>
+  <button class="btn" id="btnReload">丢弃改动</button>
+  <button class="btn primary" id="btnSave">保存</button>
+</div>
+
+<script>
+"use strict";
+
+/* ---------------- 基础 ---------------- */
+
+const $ = (id) => document.getElementById(id);
+const state = { snap: null, base: "" };
+
+function logLine(text) {
+  const box = $("logBox");
+  if (!box) return;
+  const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  box.textContent = `[${t}] ${text}\n` + box.textContent.replace(/^（这里会显示本页的操作记录）\n?/, "");
+}
+
+function bar(text, kind) {
+  const el = $("barStatus");
+  el.textContent = text || "";
+  el.className = "status" + (kind ? " " + kind : "");
+}
+
+/* ---------------- 标签页 ---------------- */
+
+$("tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-tab]");
+  if (!btn) return;
+  for (const b of $("tabs").querySelectorAll("button")) b.classList.toggle("on", b === btn);
+  for (const p of document.querySelectorAll(".panel")) {
+    p.classList.toggle("on", p.dataset.panel === btn.dataset.tab);
+  }
+  if (btn.dataset.tab === "status") refreshStatus();
+});
+
+/* ---------------- 窗口按钮 ---------------- */
+
+function sendWin(channel) {
+  try {
+    const { ipcRenderer } = require("electron");
+    ipcRenderer.send(channel);
+  } catch {
+    /* 在普通浏览器里打开的，按钮不生效 */
+  }
+}
+$("wmin").addEventListener("click", () => sendWin("plugin:bili-live-pet:win-minimize"));
+$("wclose").addEventListener("click", () => sendWin("plugin:bili-live-pet:win-close"));
+
+/* ---------------- 读写配置 ---------------- */
+
+const KEY_MASK = "********";
+
+async function loadSettings() {
+  bar("正在读取配置…");
+  const r = await fetch("/api/settings", { cache: "no-store" });
+  if (!r.ok) throw new Error(`读取失败 HTTP ${r.status}`);
+  const data = await r.json();
+  if (!data.ok) throw new Error(data.message || "读取失败");
+  state.snap = data;
+  fill(data);
+  bar("已读取当前配置", "ok");
+}
+
+function maskKey(k) {
+  const s = String(k || "");
+  if (!s) return "";
+  if (s.length <= 8) return KEY_MASK;
+  return s.slice(0, 4) + "…" + s.slice(-4);
+}
+
+function fill(d) {
+  const c = d.config || {};
+  const dm = c.danmaku || {};
+  const ai = c.ai || {};
+  const llm = ai.llm || {};
+  const tts = ai.tts || {};
+  const reply = ai.reply || {};
+
+  // 基本
+  $("personRatio").value = Math.round((c.personRatio ?? 0.98) * 100);
+  $("personRatioVal").textContent = Math.round((c.personRatio ?? 0.98) * 100) + "%";
+  $("modelZoom").value = Math.round((c.modelZoom ?? 1) * 100);
+  $("modelZoomVal").textContent = Math.round((c.modelZoom ?? 1) * 100) + "%";
+  $("bubbleMs").value = c.bubbleMs ?? 6000;
+  $("port").value = c.port ?? 8848;
+  $("autoStart").checked = c.autoStart !== false;
+  state.base = d.base || location.origin;
+  $("baseUrl").textContent = state.base + "/";
+
+  // 弹幕
+  $("dmEnabled").checked = dm.enabled === true;
+  $("dmEnabledLab").textContent = dm.enabled ? "开" : "关";
+  $("dmRoom").value = dm.roomId ? String(dm.roomId) : "";
+  $("dmShowName").checked = dm.showName !== false;
+  const welcome = dm.welcome || {};
+  $("dmWelcome").checked = welcome.enabled === true;
+  $("dmWelcomeTpl").value = welcome.template || "";
+  $("dmMinGap").value = dm.minGapMs ?? 1500;
+  $("dmUserCd").value = dm.userCooldownSec ?? 20;
+  $("dmDedupe").value = dm.dedupeWindowSec ?? 8;
+  $("dmMaxLen").value = dm.maxLength ?? 60;
+  $("dmBlock").value = Array.isArray(dm.blockKeywords) ? dm.blockKeywords.join(", ") : "";
+
+  renderKeywords(Array.isArray(dm.keywords) ? dm.keywords : []);
+  $("kwReply").checked = dm.keywordReplyEnabled === true;
+
+  const gift = dm.gift || {};
+  $("giftThanks").checked = gift.thanks !== false;
+  $("giftTpl").value = gift.thanksTemplate || "";
+  $("giftBig").value = gift.bigMinPrice ?? 5000;
+  $("giftBigTpl").value = gift.bigTemplate || "";
+  $("giftMotionMin").value = gift.motionMinPrice ?? 100;
+  $("giftUserCd").value = gift.userCooldownSec ?? 15;
+  const guard = dm.guard || {};
+  $("guardOn").checked = guard.enabled !== false;
+  $("guardTpl").value = guard.template || "";
+  const sc = dm.superChat || {};
+  $("scOn").checked = sc.enabled !== false;
+  $("scMs").value = sc.ms ?? 9000;
+
+  // AI
+  $("aiEnabled").checked = ai.enabled === true;
+  $("aiEnabledLab").textContent = ai.enabled ? "开" : "关";
+  $("llmBase").value = llm.baseUrl || "";
+  $("llmKey").value = "";
+  $("llmKey").placeholder = llm.apiKey ? `已设置（${maskKey(llm.apiKey)}），留空不改` : "还没填";
+  $("llmKeyTip").textContent = llm.apiKey ? "已保存的 key 不会回显，留空就保持原样。" : "填一个 OpenAI 兼容的 key。";
+  $("llmModel").value = llm.model || "";
+  $("llmTemp").value = llm.temperature ?? 0.9;
+  $("llmMaxTokens").value = llm.maxTokens ?? 80;
+  $("llmTimeout").value = llm.timeoutMs ?? 12000;
+  $("llmPersona").value = llm.persona || "";
+  $("llmExtra").value = llm.extraBody ? JSON.stringify(llm.extraBody) : "";
+
+  const kinds = reply.kinds || {};
+  $("kDanmaku").checked = kinds.danmaku === true;
+  $("kGift").checked = kinds.gift === true;
+  $("kGuard").checked = kinds.guard === true;
+  $("kSC").checked = kinds.superChat === true;
+  $("kEnter").checked = kinds.enter === true;
+
+  const ck = reply.contextKinds || {};
+  $("cDanmaku").checked = ck.danmaku === true;
+  $("cGift").checked = ck.gift === true;
+  $("cGuard").checked = ck.guard === true;
+  $("cSC").checked = ck.superChat === true;
+
+  $("maxChars").value = reply.maxChars ?? 40;
+  $("minGap").value = reply.minGapMs ?? 1200;
+  $("queueMax").value = reply.queueMax ?? 4;
+  $("contextLines").value = reply.contextLines ?? 6;
+  $("retryOn429").value = reply.retryOn429 ?? 1;
+
+  // TTS
+  $("ttsEnabled").checked = tts.enabled === true;
+  $("ttsEnabledLab").textContent = tts.enabled ? "开" : "关";
+  $("ttsProtocol").value = tts.protocol || "mimo";
+  $("ttsBase").value = tts.baseUrl || "";
+  $("ttsKey").value = "";
+  $("ttsKey").placeholder = tts.apiKey ? `已设置（${maskKey(tts.apiKey)}），留空不改` : "还没填";
+  $("ttsKeyTip").textContent = tts.apiKey ? "已保存的 key 不会回显，留空就保持原样。" : "";
+  $("ttsPath").value = tts.path || "";
+  $("ttsModel").value = tts.model || "";
+  $("ttsFormat").value = tts.format || "wav";
+  $("ttsTimeout").value = tts.timeoutMs ?? 60000;
+  $("ttsSpeed").value = tts.speed ?? 1;
+
+  $("voicePath").value = tts.voiceAudioPath || "";
+  $("voiceRefMaxSec").value = tts.voiceRefMaxSec ?? 0;
+  $("stylePrompt").value = tts.stylePrompt || "";
+  $("trimSilence").checked = tts.trimSilence !== false;
+  $("silenceKeep").value = tts.silenceKeepMs ?? 220;
+  $("silenceMin").value = tts.silenceMinMs ?? 320;
+  $("maxDurationRatio").value = tts.maxDurationRatio ?? 0;
+  $("retryOnTooLong").value = tts.retryOnTooLong ?? 1;
+
+  $("voiceFileTip").textContent = d.voiceFileNote || "";
+}
+
+/* ---------------- 关键词表 ---------------- */
+
+function renderKeywords(list) {
+  const box = $("kwList");
+  box.innerHTML = "";
+  for (const rule of list) {
+    addKeywordRow(rule.match || [], rule.motion || "", rule.expression || "");
+  }
+}
+
+function addKeywordRow(match, motion, expression) {
+  const row = document.createElement("div");
+  row.className = "kw-row";
+  row.innerHTML =
+    `<input type="text" class="kw-m" value="${escapeAttr(Array.isArray(match) ? match.join(", ") : match)}" placeholder="你好, hi">` +
+    `<input type="text" class="kw-mo" value="${escapeAttr(motion)}" placeholder="wink">` +
+    `<input type="text" class="kw-e" value="${escapeAttr(expression)}" placeholder="星星眼">` +
+    `<button type="button" title="删掉">✕</button>`;
+  row.querySelector("button").addEventListener("click", () => row.remove());
+  $("kwList").appendChild(row);
+}
+
+function escapeAttr(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;");
+}
+
+$("btnAddKw").addEventListener("click", () => addKeywordRow([], "", ""));
+
+/* ---------------- 收集并保存 ---------------- */
+
+function readKeywords() {
+  const out = [];
+  for (const row of $("kwList").querySelectorAll(".kw-row")) {
+    const m = row.querySelector(".kw-m").value.trim();
+    if (!m) continue;
+    const match = m.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+    if (!match.length) continue;
+    const item = { match };
+    const mo = row.querySelector(".kw-mo").value.trim();
+    const ex = row.querySelector(".kw-e").value.trim();
+    if (mo) item.motion = mo;
+    if (ex) item.expression = ex;
+    out.push(item);
+  }
+  return out;
+}
+
+function parseJsonOrNull(text) {
+  const s = String(text || "").trim();
+  if (!s) return null;
+  return JSON.parse(s);
+}
+
+function collect() {
+  const patch = {
+    personRatio: Number($("personRatio").value) / 100,
+    modelZoom: Number($("modelZoom").value) / 100,
+    bubbleMs: Number($("bubbleMs").value),
+    port: Number($("port").value),
+    autoStart: $("autoStart").checked,
+    danmaku: {
+      enabled: $("dmEnabled").checked,
+      roomId: Number(String($("dmRoom").value).replace(/\D/g, "")) || 0,
+      showName: $("dmShowName").checked,
+      minGapMs: Number($("dmMinGap").value),
+      userCooldownSec: Number($("dmUserCd").value),
+      dedupeWindowSec: Number($("dmDedupe").value),
+      maxLength: Number($("dmMaxLen").value),
+      blockKeywords: String($("dmBlock").value)
+        .split(/[,，]/)
+        .map((x) => x.trim())
+        .filter(Boolean),
+      keywords: readKeywords(),
+      keywordReplyEnabled: $("kwReply").checked,
+      welcome: {
+        enabled: $("dmWelcome").checked,
+        template: $("dmWelcomeTpl").value,
+      },
+      gift: {
+        thanks: $("giftThanks").checked,
+        thanksTemplate: $("giftTpl").value,
+        motionMinPrice: Number($("giftMotionMin").value),
+        userCooldownSec: Number($("giftUserCd").value),
+        bigMinPrice: Number($("giftBig").value),
+        bigTemplate: $("giftBigTpl").value,
+      },
+      guard: {
+        enabled: $("guardOn").checked,
+        template: $("guardTpl").value,
+      },
+      superChat: {
+        enabled: $("scOn").checked,
+        ms: Number($("scMs").value),
+      },
+    },
+    ai: {
+      enabled: $("aiEnabled").checked,
+      llm: {
+        baseUrl: $("llmBase").value.trim(),
+        model: $("llmModel").value.trim(),
+        temperature: Number($("llmTemp").value),
+        maxTokens: Number($("llmMaxTokens").value),
+        timeoutMs: Number($("llmTimeout").value),
+        persona: $("llmPersona").value,
+        extraBody: parseJsonOrNull($("llmExtra").value),
+      },
+      tts: {
+        enabled: $("ttsEnabled").checked,
+        protocol: $("ttsProtocol").value,
+        baseUrl: $("ttsBase").value.trim(),
+        path: $("ttsPath").value.trim(),
+        model: $("ttsModel").value.trim(),
+        format: $("ttsFormat").value.trim(),
+        timeoutMs: Number($("ttsTimeout").value),
+        speed: Number($("ttsSpeed").value),
+        voiceAudioPath: $("voicePath").value.trim(),
+        voiceRefMaxSec: Number($("voiceRefMaxSec").value),
+        stylePrompt: $("stylePrompt").value,
+        trimSilence: $("trimSilence").checked,
+        silenceKeepMs: Number($("silenceKeep").value),
+        silenceMinMs: Number($("silenceMin").value),
+        maxDurationRatio: Number($("maxDurationRatio").value),
+        retryOnTooLong: Number($("retryOnTooLong").value),
+      },
+      reply: {
+        kinds: {
+          danmaku: $("kDanmaku").checked,
+          gift: $("kGift").checked,
+          guard: $("kGuard").checked,
+          superChat: $("kSC").checked,
+          enter: $("kEnter").checked,
+        },
+        contextKinds: {
+          danmaku: $("cDanmaku").checked,
+          gift: $("cGift").checked,
+          guard: $("cGuard").checked,
+          superChat: $("cSC").checked,
+          enter: false,
+        },
+        maxChars: Number($("maxChars").value),
+        minGapMs: Number($("minGap").value),
+        queueMax: Number($("queueMax").value),
+        contextLines: Number($("contextLines").value),
+        retryOn429: Number($("retryOn429").value),
+      },
+    },
+  };
+
+  // key 留空 = 保持原值，不提交空字符串去覆盖
+  const llmKey = $("llmKey").value.trim();
+  if (llmKey) patch.ai.llm.apiKey = llmKey;
+  const ttsKey = $("ttsKey").value.trim();
+  if (ttsKey) patch.ai.tts.apiKey = ttsKey;
+
+  return patch;
+}
+
+async function save() {
+  const btn = $("btnSave");
+  btn.disabled = true;
+  bar("正在保存…");
+  try {
+    const patch = collect();
+    const r = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const data = await r.json();
+    if (!data.ok) throw new Error(data.message || "保存失败");
+
+    logLine("保存成功" + (data.message ? "：" + data.message : ""));
+    bar(data.message || "已保存", data.needRestart ? "warn" : "ok");
+
+    // 保存后重新读一遍，把 key 占位换算回来
+    await loadSettings();
+    bar(data.message || "已保存", data.needRestart ? "warn" : "ok");
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    logLine("保存失败：" + msg);
+    bar("保存失败：" + msg, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("btnSave").addEventListener("click", save);
+$("btnReload").addEventListener("click", () => {
+  loadSettings().catch((e) => bar("读取失败：" + e.message, "bad"));
+});
+
+/* ---------------- 基本页按钮 ---------------- */
+
+$("btnCopyUrl").addEventListener("click", async () => {
+  const url = state.base + "/";
+  try {
+    await navigator.clipboard.writeText(url);
+    bar("地址已复制", "ok");
+  } catch {
+    bar("复制不了，手动选一下：" + url, "warn");
+  }
+});
+
+$("btnOpenPreview").addEventListener("click", async () => {
+  const url = state.base + "/";
+  try {
+    require("electron").shell.openExternal(url);
+  } catch {
+    window.open(url, "_blank");
+  }
+});
+
+$("btnReloadPage").addEventListener("click", async () => {
+  try {
+    const r = await fetch("/api/reload", { method: "POST" });
+    const d = await r.json();
+    bar(`已通知 ${d.delivered || 0} 个画面重新加载`, "ok");
+    logLine("画面重新加载，接收方 " + (d.delivered || 0));
+  } catch (e) {
+    bar("通知失败：" + e.message, "bad");
+  }
+});
+
+/* ---------------- 试听 ---------------- */
+
+$("btnTestVoice").addEventListener("click", async () => {
+  const text = $("testText").value.trim();
+  if (!text) return;
+  const btn = $("btnTestVoice");
+  const st = $("testStatus");
+  btn.disabled = true;
+  st.textContent = "合成中…（用长参考音频要十几秒）";
+  st.style.color = "var(--ink-3)";
+  try {
+    const r = await fetch("/api/settings/test-voice", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      st.textContent = `失败：${d.message || "未知错误"}${d.ms ? `（${d.ms}ms）` : ""}`;
+      st.style.color = "var(--bad)";
+      logLine("试听失败：" + (d.message || ""));
+      return;
+    }
+    const audio = $("testAudio");
+    audio.src = d.url;
+    audio.style.display = "block";
+    await audio.play().catch(() => {});
+    st.textContent = `${(d.bytes / 1024).toFixed(0)}KB，耗时 ${d.ms}ms`;
+    st.style.color = "var(--ok)";
+    logLine(`试听成功：${d.ms}ms ${(d.bytes / 1024).toFixed(0)}KB`);
+  } catch (e) {
+    st.textContent = "请求失败：" + e.message;
+    st.style.color = "var(--bad)";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/* ---------------- 状态页 ---------------- */
+
+async function refreshStatus() {
+  try {
+    const r = await fetch("/api/health", { cache: "no-store" });
+    const d = await r.json();
+    const ai = d.ai || {};
+    const dm = d.danmaku || {};
+    const inter = d.interaction || {};
+
+    const pill = (on, text) => `<span class="pill ${on ? "on" : "off"}">${text}</span>`;
+
+    $("statusBox").innerHTML = [
+      `<div class="kv"><span>版本</span><b>${d.version || "-"}</b></div>`,
+      `<div class="kv"><span>运行时长</span><b>${fmtDur(d.uptimeSec)}</b></div>`,
+      `<div class="kv"><span>连着几个画面</span><b>${d.clients ?? 0}</b></div>`,
+      `<div class="kv"><span>弹幕桥</span><b>${dm.detail || dm.state || "未启用"}</b></div>`,
+      `<div class="kv"><span>AI</span>${pill(ai.llmReady, ai.llmReady ? "模型就绪 " + (ai.llmModel || "") : "模型未就绪")}</div>`,
+      `<div class="kv"><span>语音</span>${pill(ai.ttsReady, ai.ttsReady ? "TTS 就绪 " + (ai.ttsModel || "") : "TTS 未就绪")}</div>`,
+      ai.voiceRefFile
+        ? `<div class="kv"><span>参考音频</span><b>${fmtBytes(ai.voiceRefBytes)}${ai.voiceRefSeconds ? " / " + ai.voiceRefSeconds.toFixed(1) + "s" : ""}${ai.voiceRefTrimmed ? "（已截短）" : ""}</b></div>`
+        : "",
+      ai.voiceRefFile ? `<div class="kv"><span>路径</span><b style="font-weight:400;word-break:break-all">${ai.voiceRefFile}</b></div>` : "",
+      ai.lastError ? `<div class="kv"><span>最后错误</span><b style="color:var(--bad);font-weight:400">${esc(ai.lastError).slice(0, 200)}</b></div>` : "",
+    ].join("");
+
+    $("statsBox").innerHTML = [
+      `<div class="kv"><span>生成台词</span><b>${ai.generated ?? 0}</b><span style="color:var(--ink-3)">失败 ${ai.generateFailed ?? 0}</span></div>`,
+      `<div class="kv"><span>合成语音</span><b>${ai.spoken ?? 0}</b><span style="color:var(--ink-3)">失败 ${ai.speakFailed ?? 0}</span></div>`,
+      `<div class="kv"><span>被限流</span><b>${ai.rateLimited ?? 0}</b><span style="color:var(--ink-3)">压静音 ${ai.silenceTrimmed ?? 0} 次</span></div>`,
+      `<div class="kv"><span>排队丢弃</span><b>${ai.dropped ?? 0}</b><span style="color:var(--ink-3)">缓存音频 ${ai.cachedAudio ?? 0}</span></div>`,
+      `<div class="kv"><span>弹幕</span><b>${inter.danmaku ?? 0}</b><span style="color:var(--ink-3)">念了 ${inter.danmakuSaid ?? 0}／去重 ${inter.skippedDedupe ?? 0}／冷却 ${inter.skippedCooldown ?? 0}</span></div>`,
+      `<div class="kv"><span>礼物</span><b>${inter.gifts ?? 0}</b><span style="color:var(--ink-3)">上舰 ${inter.guards ?? 0}／SC ${inter.superChats ?? 0}</span></div>`,
+      ai.lastText ? `<div class="kv"><span>最后一句</span><b style="font-weight:400">${esc(ai.lastText)}</b></div>` : "",
+    ].join("");
+  } catch (e) {
+    $("statusBox").innerHTML = `<div class="kv"><b style="color:var(--bad)">读取失败：${esc(e.message)}</b></div>`;
+  }
+}
+
+$("btnRefreshStatus").addEventListener("click", refreshStatus);
+
+function fmtDur(sec) {
+  const n = Number(sec) || 0;
+  const h = Math.floor(n / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  const s = n % 60;
+  if (h) return `${h}小时${m}分`;
+  if (m) return `${m}分${s}秒`;
+  return `${s}秒`;
+}
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v > 1024 * 1024) return (v / 1024 / 1024).toFixed(2) + " MB";
+  return (v / 1024).toFixed(0) + " KB";
+}
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/* ---------------- 联动 ---------------- */
+
+$("personRatio").addEventListener("input", () => {
+  $("personRatioVal").textContent = $("personRatio").value + "%";
+});
+$("modelZoom").addEventListener("input", () => {
+  $("modelZoomVal").textContent = $("modelZoom").value + "%";
+});
+$("dmEnabled").addEventListener("change", () => {
+  $("dmEnabledLab").textContent = $("dmEnabled").checked ? "开" : "关";
+});
+$("aiEnabled").addEventListener("change", () => {
+  $("aiEnabledLab").textContent = $("aiEnabled").checked ? "开" : "关";
+});
+$("ttsEnabled").addEventListener("change", () => {
+  $("ttsEnabledLab").textContent = $("ttsEnabled").checked ? "开" : "关";
+});
+
+/* ---------------- 启动 ---------------- */
+
+loadSettings()
+  .then(() => logLine("设置界面已就绪"))
+  .catch((e) => {
+    bar("读取失败：" + e.message, "bad");
+    logLine("读取失败：" + e.message);
+  });
+</script>
+</body>
+</html>
