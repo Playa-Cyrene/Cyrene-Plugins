@@ -236,10 +236,15 @@ function dataDir() {
  * 默认是插件私有存储下的 shots/；如果配置了 shotDir，就用它——
  * 有些权限档位（比如 project-read-only）只允许对话侧读工作区，
  * 私有存储里的图会被 Read 拒掉，这时把目录指到工作区内就能走通。
+ *
+ * create = false 时只算路径、不碰磁盘。状态查询、配置快照这类声明为只读的地方
+ * 必须用它——否则「看一眼状态」会顺手把目录建出来，宿主按 safe 放行的操作
+ * 实际带了文件写入。
  */
-function shotsDir() {
+function shotsDir({ create = true } = {}) {
   const custom = cfg && typeof cfg.shotDir === "string" ? cfg.shotDir.trim() : "";
   const dir = custom ? (path.isAbsolute(custom) ? custom : path.resolve(ROOT, custom)) : path.join(dataDir(), "shots");
+  if (!create) return dir;
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch {
@@ -1392,7 +1397,7 @@ function safeJson(value) {
  * 插件自己的 LLM 服务只吃纯文本，塞不进图片，
  * 所以产物是「一张图 + 一条待办」，由下一轮对话里的昔涟自己 Read 看图、再开口评价。
  */
-async function watchOnce({ notify = true, evaluate = null } = {}) {
+async function watchOnce({ notify = null, evaluate = null } = {}) {
   if (!isAlive()) return { ok: false, message: "桌宠窗口没开" };
   const shot = await grabScreen({
     width: cfg.watchWidth,
@@ -1405,19 +1410,23 @@ async function watchOnce({ notify = true, evaluate = null } = {}) {
   }
 
   const wantEvaluate = evaluate == null ? cfg.watchEvaluate !== false : !!evaluate;
+  // notify 传了就以这一次为准：面板「现在看一次」和 grabNow 都显式传 true，
+  // 用户关掉全局提醒之后手动抓的这张，也照样要挂待办送进对话。
+  // 没传（定时器那条链路自己会传 cfg.watchNotify）才回落到配置。
+  const wantNotify = notify == null ? cfg.watchNotify !== false : !!notify;
 
   lastShot = {
     path: shot.path,
     width: shot.width,
     height: shot.height,
     at: Date.now(),
-    notified: !!notify && cfg.watchNotify,
+    notified: wantNotify,
     evaluate: wantEvaluate,
   };
 
-  // 挂待办要同时满足「要评价」和「对话提醒开着」。
+  // 挂待办要同时满足「要评价」和「这一次要提醒」。
   // 只关掉提醒、留着评价时，这张图不该再被带进对话送去分析。
-  const shouldReview = wantEvaluate && cfg.watchNotify !== false;
+  const shouldReview = wantEvaluate && wantNotify;
   if (shouldReview) {
     const nextAt = Date.now();
     // 上一张还没等到评价就被新图顶掉：先收进 backlog，别让它和新的混成一条
@@ -1466,6 +1475,8 @@ function clearReview(path) {
     log("读屏评价已完成", target);
     pendingReview = reviewBacklog.length ? reviewBacklog.pop() : null;
     markShotReviewed(target);
+    // 面板上的「待评价」是从快照读的：清掉之后不广播，它会一直停在旧路径上
+    broadcastConfig();
     return true;
   }
 
@@ -1474,6 +1485,7 @@ function clearReview(path) {
     log("读屏评价已完成（补交）", target);
     reviewBacklog.splice(idx, 1);
     markShotReviewed(target);
+    broadcastConfig();
     return true;
   }
   return false;
@@ -1520,7 +1532,7 @@ function watchSummary() {
     notify: cfg.watchNotify !== false,
     evaluate: cfg.watchEvaluate !== false,
     size: `${cfg.watchWidth}×${cfg.watchHeight}`,
-    dir: shotsDir(),
+    dir: shotsDir({ create: false }),
     customDir: !!cfg.shotDir,
     lastPath: lastShot ? lastShot.path : "",
     lastAt: lastShot ? lastShot.at : 0,
@@ -1803,7 +1815,7 @@ function buildTools() {
           }
         }
         lines.push(`模型目录：${path.join(ROOT, "assets", "models", "cyrene")}`);
-        lines.push(`截图目录：${shotsDir()}${cfg.shotDir ? "（自定义）" : "（插件私有存储，工作区外）"}`);
+        lines.push(`截图目录：${shotsDir({ create: false })}${cfg.shotDir ? "（自定义）" : "（插件私有存储，工作区外）"}`);
         lines.push(`运行日志：${path.join(dataDir(), "pet.log")}（上限约 1 MiB）`);
         return lines.join("\n");
       },
@@ -2076,7 +2088,7 @@ async function register(ctx) {
         }
         if (cfg.watchEnabled) {
           lines.push(
-            `读屏截图目录：${shotsDir()}${
+            `读屏截图目录：${shotsDir({ create: false })}${
               cfg.shotDir ? "（自定义，对话侧 Read 应按这个路径读）" : "（插件私有存储，可能在工作区外；若 Read 报权限拒绝，请让用户把截图目录换到工作区内，用 cyrene-pet-live_watch 的 shotDir）"
             }`,
           );

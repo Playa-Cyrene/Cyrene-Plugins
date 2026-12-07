@@ -493,6 +493,8 @@
 
       /* ---------------- 音色列表 ---------------- */
       let voiceCache = [];
+      /** 最近一次从配置里拿到的音色名：音色晚到时用它把选择补回来。 */
+      let wantedVoice = "";
 
       function loadVoiceList() {
         try {
@@ -504,11 +506,12 @@
       }
 
       function ensureVoiceOptions(current) {
+        if (current != null) wantedVoice = current || "";
         loadVoiceList();
         const sel = el.voiceSel;
         if (!sel) return;
 
-        const want = current || "";
+        const want = wantedVoice;
         const sig = voiceCache.map((v) => `${v.name}|${v.lang}`).join(";") + "#" + want;
         if (sel.dataset.sig === sig) return;
         sel.dataset.sig = sig;
@@ -541,7 +544,14 @@
 
       try {
         loadVoiceList();
-        if (window.speechSynthesis) window.speechSynthesis.onvoiceschanged = loadVoiceList;
+        // 首次 getVoices() 常常是空的，音色稍后才到；
+        // 只更新缓存的话下拉框会一直空着，这里要顺手把选项和文字重建一遍。
+        if (window.speechSynthesis) {
+          window.speechSynthesis.onvoiceschanged = () => {
+            const picked = el.voiceSel ? el.voiceSel.value : "";
+            ensureVoiceOptions(picked || wantedVoice);
+          };
+        }
       } catch {
         /* 忽略 */
       }

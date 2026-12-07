@@ -546,9 +546,10 @@ function applyConfig(payload) {
 
   if (payload.voiceEnabled != null) {
     const nextVoice = !!payload.voiceEnabled;
-    // 从开切到关：先把已经在念的那条掐掉。
-    // 只改布尔值的话，「一键静音」对当前这一句完全无效，得等它自己念完。
-    if (voiceEnabled && !nextVoice) stopSpeaking();
+    // 收到明确的 false 就掐掉正在念的那条，别等它念完。
+    // 只看「从开切到关」不够：试听是 forceVoice 起来的，不改变 voiceEnabled，
+    // 那时再点一键静音，前后都是关，旧写法放不掉这一句。
+    if (!nextVoice) stopSpeaking();
     voiceEnabled = nextVoice;
   }
   if (payload.voiceRate != null) voiceRate = clampNum(payload.voiceRate, 0.5, 2, 1);
@@ -583,7 +584,11 @@ function bindHostMessages() {
     hostSpoke = true;
     runOrQueue(() => say(payload));
   });
-  PET.onPlay((payload) => runOrQueue(() => play((payload && payload.name) || "random")));
+  PET.onPlay((payload) => {
+    // 动作也会带一句台词：让它也算「宿主开过口」，免得开场招呼把它顶掉
+    hostSpoke = true;
+    runOrQueue(() => play((payload && payload.name) || "random"));
+  });
   PET.onClickThrough(() => {
     document.body.style.cursor = "default";
   });
