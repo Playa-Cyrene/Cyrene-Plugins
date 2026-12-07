@@ -535,10 +535,9 @@ function applyConfig(payload) {
 
   if (payload.chatEnabled != null) {
     const nextChat = payload.chatEnabled !== false;
-    // 正显示时把开关关掉：立刻收起并清掉旧定时器。
-    // 只改标志的话，「长留」定下的窗口和人物缩小状态还会挂几分钟，
-    // 这期间新消息又走气泡，两个就叠在一起了。
-    if (!nextChat) hideChatWindow();
+    // 只在「开 → 关」这一下收窗：每次广播都收的话，
+    // 别处刚显示出来的内容会被下一次刷新顺手抹掉。
+    if (chatEnabled && !nextChat) hideChatWindow();
     chatEnabled = nextChat;
   }
   if (payload.chatHoldSec != null) chatHoldSec = clampNum(payload.chatHoldSec, 4, 600, chatHoldSec);

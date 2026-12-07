@@ -1440,6 +1440,9 @@ async function watchOnce({ notify = null, evaluate = null } = {}) {
       path: shot.path,
       at: nextAt,
       asked: pendingReview && pendingReview.asked ? pendingReview.asked + 1 : 1,
+      // 这张要不要送进对话，在抓的这一刻就定下来。
+      // 手动「现在看一次」传的是 notify: true，之后全局开关关着也得照样送。
+      notify: wantNotify,
     };
   } else {
     pendingReview = null;
@@ -1656,7 +1659,7 @@ function buildTools() {
       id: "cyrene-pet-live_say",
       name: "让桌面上的昔涟说一句话",
       description:
-        "在桌面桌宠头顶显示一句话。用户说「让她说……」「跟桌面上的昔涟说一声」「让桌宠提醒我」时使用；读屏评价会自动进头顶聊天窗，也用它说出来。text 是要显示的原话，一到两句、别太长；mode 选 chat（头顶聊天窗口，可累积）或 bubble（单条气泡，会自己消失），不填按当前设置走；ms 是气泡停留毫秒数，可不填；shot 是这次评价对应的截图路径——读屏提示里给了路径时原样传进来，只核销这一张；不传就只当普通一句话说，不会动任何待评价的截图。",
+        "在桌面桌宠头顶显示一句话。用户说「让她说……」「跟桌面上的昔涟说一声」「让桌宠提醒我」时使用；读屏评价平时进头顶聊天窗，聊天窗关着时走气泡，也用它说出来。text 是要显示的原话，一到两句、别太长；mode 选 chat（头顶聊天窗口，可累积）或 bubble（单条气泡，会自己消失），不填按当前设置走；ms 是气泡停留毫秒数，可不填；shot 是这次评价对应的截图路径——读屏提示里给了路径时原样传进来，只核销这一张；不传就只当普通一句话说，不会动任何待评价的截图。",
       risk: "safe",
       effectKind: "write",
       inputSchema: {
@@ -1683,10 +1686,20 @@ function buildTools() {
         // 兜底取 pendingReview 会把一条普通提醒误当成评价，说完就把待办核销掉。
         // 读屏提示里已经要求把路径原样传进来，正常流程不会漏。
         const reviewTarget = String((args && args.shot) || "").trim();
-        // 读屏评价一律进头顶聊天窗，其它话按参数走
+        // 评价默认进头顶聊天窗（能累积、能回看）；但聊天窗关着时得退成气泡——
+        // 否则说完紧接着的核销广播会把刚显示的那条收掉，用户什么都看不到。
         const isReview = !!reviewTarget;
+        const chatOn = cfg.chatEnabled !== false;
         const wanted = String((args && args.mode) || "auto").toLowerCase();
-        const mode = isReview ? "chat" : wanted === "chat" ? "chat" : wanted === "bubble" ? "bubble" : "auto";
+        const mode = isReview
+          ? chatOn
+            ? "chat"
+            : "bubble"
+          : wanted === "chat"
+            ? "chat"
+            : wanted === "bubble"
+              ? "bubble"
+              : "auto";
         const ok = speakNow({ text: text.slice(0, 600), ms: Number(args && args.ms) || 0, mode });
         // 只核销这句话真正评价的那一张；别把后来新截的图一起清掉
         if (ok) clearReview(reviewTarget);
@@ -2095,9 +2108,10 @@ async function register(ctx) {
         }
 
         // 读屏：有待评价的图就催一次，必须看图说话；否则只留一条普通提醒
-        // 注入前再看一眼对话提醒：中途关掉的话，已经挂着的那张也不再送出去
+        // 这张要不要送出去看它自己的 notify：手动抓的那张不受全局开关影响
         const now = Date.now();
-        if (pendingReview && pendingReview.path && cfg.watchNotify !== false) {
+        const pendingNotify = pendingReview && pendingReview.notify != null ? pendingReview.notify !== false : cfg.watchNotify !== false;
+        if (pendingReview && pendingReview.path && pendingNotify) {
           const ageMin = Math.max(0, Math.round((now - pendingReview.at) / 60000));
           if (ageMin <= 30) {
             lines.push(
@@ -2119,8 +2133,9 @@ async function register(ctx) {
             pendingReview = null;
             reviewBacklog.length = 0;
           }
-        } else if (cfg.watchEnabled && cfg.watchNotify && lastShot && lastShot.path && lastShot.at && !lastShot.reviewed) {
+        } else if (lastShot && lastShot.path && lastShot.at && !lastShot.reviewed && (lastShot.notified === true || (lastShot.notified == null && cfg.watchEnabled && cfg.watchNotify))) {
           // reviewed 的那张已经评价过了：别再每轮把同一条路径和读图建议送一遍
+          // 要不要提这张看它自己的 notified，别回头再读全局开关
           const ageMin = Math.round((now - lastShot.at) / 60000);
           if (ageMin <= Math.max(30, Math.round(cfg.watchIntervalSec / 60) * 3)) {
             lines.push(
