@@ -82,6 +82,15 @@ const pendingCommands = [];
 const PENDING_COMMANDS_MAX = 24;
 
 /**
+ * 「一键静音」的代次。
+ *
+ * 模型还在解码时点「试听一句」，这条 say 会带着 forceVoice 排进 pendingCommands；
+ * 紧接着点静音，只 cancel 掉当前朗读是不够的——队列里那条回放时照样出声。
+ * 所以每条强制试听记下入队时的代次，回放时对不上就只显示文字、不再朗读。
+ */
+let voiceStopGeneration = 0;
+
+/**
  * 这个窗口里宿主有没有让它说过话（含还在排队的那些）。
  *
  * 开场招呼是自动播的；如果启动期正好排了一条外部 say，回放之后那句招呼
@@ -284,7 +293,10 @@ function say(payload) {
   const mode = String((payload && payload.mode) || "auto").toLowerCase();
   const useChat = mode === "chat" || (mode === "auto" && chatEnabled);
 
-  speakText(body, !!(payload && payload.forceVoice));
+  // muteVoice：排队期间用户已经点了静音，文字照显、声音不再补播
+  if (!(payload && payload.muteVoice)) {
+    speakText(body, !!(payload && payload.forceVoice));
+  }
 
   if (useChat) appendChat(body);
   else showBubble(body, payload && payload.ms);
@@ -580,7 +592,16 @@ function bindHostMessages() {
   PET.onSay((payload) => {
     // 记下来：开场招呼看到这个标志就不播了，免得顶掉这条
     hostSpoke = true;
-    runOrQueue(() => say(payload));
+    const forceVoice = !!(payload && payload.forceVoice);
+    const generation = voiceStopGeneration;
+    runOrQueue(() => {
+      // 排队期间点过静音：这条试听作废，只把文字显示出来
+      if (forceVoice && generation !== voiceStopGeneration) {
+        say(Object.assign({}, payload, { forceVoice: false, muteVoice: true }));
+        return;
+      }
+      say(payload);
+    });
   });
   PET.onPlay((payload) => {
     // 动作也会带一句台词：让它也算「宿主开过口」，免得开场招呼把它顶掉
@@ -601,9 +622,10 @@ function bindHostMessages() {
   // 宿主改了配置
   PET.onConfig((payload) => applyConfig(payload));
 
-  // 用户明确要求静音：立刻停掉正在念的那一条（含试听）
+  // 用户明确要求静音：立刻停掉正在念的那一条（含试听），并作废还在排队的试听
   if (typeof PET.onVoiceStop === "function") {
     PET.onVoiceStop(() => {
+      voiceStopGeneration += 1;
       stopSpeaking();
       mark("voice-stopped");
     });
