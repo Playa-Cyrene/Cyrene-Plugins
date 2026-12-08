@@ -230,15 +230,28 @@ function readConfig(ctx) {
   return merged;
 }
 
+/**
+ * 保存配置：先落盘，成功了才换内存。
+ *
+ * 宿主的 storage.set 是同步落盘，磁盘满、临时文件替换不了都会抛错。
+ * 以前是先改 cfg 再吞掉异常，设置页照样提示「已保存」，可插件一重启
+ * 又读回旧值。现在写盘失败就把错误抛出去，让设置接口和工具如实回报。
+ */
 function persistConfig(patch) {
-  cfg = deepMerge(cfg, patch || {});
-  try {
-    if (currentCtx && currentCtx.storage && typeof currentCtx.storage.set === "function") {
-      currentCtx.storage.set("config", cfg);
+  const next = deepMerge(cfg, patch || {});
+  if (currentCtx && currentCtx.storage && typeof currentCtx.storage.set === "function") {
+    try {
+      currentCtx.storage.set("config", next);
+    } catch (e) {
+      const detail = e && e.message ? e.message : String(e);
+      log("存配置失败", detail);
+      const err = new Error(`设置没能写入磁盘（${detail}）。这次改动没有保存，检查一下磁盘空间再试。`);
+      err.cause = e;
+      throw err;
     }
-  } catch (e) {
-    log("存配置失败", e && e.message ? e.message : String(e));
   }
+  cfg = next;
+  return cfg;
 }
 
 /* ---------------------------------------------------------- 设置界面接口 */
