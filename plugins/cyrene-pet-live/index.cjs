@@ -264,12 +264,16 @@ function shotsDir({ create = true } = {}) {
 const SHOTS_KEEP = 20;
 
 /**
- * 本插件自己生成的截图名：screen-<时间戳>.png / self-<时间戳>.png。
+ * 本插件自己生成的截图名：screen-<stamp>.png / self-<stamp>.png。
  *
  * shotDir 可以指向工作区里已有的目录（见 shotsDir 注释），那边还躺着项目自己的图，
  * 所以清理时必须认名字，不能见 .png 就当自己的。
+ *
+ * 而且不能只认前缀：用户自己的 screen-design.png、self-portrait.png 同样长得像。
+ * 这里锚定 stamp() 实际产出的格式 YYYYMMDD-HHmmss-SSS，只放行这个形状的文件名，
+ * 认不出来的一律当别人的图，宁可留着自己看也不删。
  */
-const SHOT_NAME_RE = /^(screen|self)-.+\.png$/i;
+const SHOT_NAME_RE = /^(?:screen|self)-\d{8}-\d{6}-\d{3}\.png$/;
 
 /**
  * 还在等评价的截图路径。
@@ -380,7 +384,18 @@ function sendToPet(channel, payload) {
   }
 }
 
+/**
+ * 用户此刻期望窗口是否可见。
+ *
+ * ensureWindow({ show }) 传进来的只是「建完之后要不要显示」这一次的意图。
+ * 如果 loadFile() 还没完成就有人调用 hide，那个局部参数不会变，
+ * ready-to-show 和加载完成后的兜底就会把窗口又显示出来，隐藏请求被吃掉。
+ * 所以可见性记成模块级状态：showWindow / hideWindow 都改它，异步回调一律读它。
+ */
+let wantVisible = false;
+
 function showWindow() {
+  wantVisible = true;
   if (!isAlive()) return false;
   try {
     win.showInactive();
@@ -392,6 +407,7 @@ function showWindow() {
 }
 
 function hideWindow() {
+  wantVisible = false;
   if (!isAlive()) return false;
   try {
     win.hide();
@@ -402,6 +418,9 @@ function hideWindow() {
 }
 
 async function ensureWindow({ show = true } = {}) {
+  // 这一次调用表达的是「之后希望它可见 / 不可见」，写进模块状态。
+  // 加载过程中真正的 show / hide 会改写它，下面两处回调都读最终值。
+  wantVisible = !!show;
   if (isAlive()) {
     if (show) showWindow();
     return win;
@@ -512,8 +531,14 @@ async function ensureWindow({ show = true } = {}) {
     });
 
     created.once("ready-to-show", () => {
-      if (!isAlive()) return;
-      if (show) created.showInactive();
+      if (!isAlive() || win !== created) return;
+      // 读模块级期望值，不用创建时的局部参数：加载期间可能已经被 hide 覆盖
+      try {
+        if (wantVisible) created.showInactive();
+        else created.hide();
+      } catch {
+        /* 忽略 */
+      }
     });
 
     await created.loadFile(ENTRY_HTML);
@@ -523,15 +548,20 @@ async function ensureWindow({ show = true } = {}) {
       flushPendingSends();
     }
 
-    // 透明窗在个别驱动上不会触发 ready-to-show，这里兜一层，保证叫得出来
-    if (show) {
+    // 透明窗在个别驱动上不会触发 ready-to-show，这里兜一层，保证叫得出来。
+    // 同样读 wantVisible：加载期间用户点了 hide，这里不能又把人显出来。
+    if (wantVisible) {
       try {
         created.showInactive();
       } catch {
         /* 忽略 */
       }
     } else {
-      created.hide();
+      try {
+        created.hide();
+      } catch {
+        /* 忽略 */
+      }
     }
     return created;
   })()
@@ -2384,6 +2414,7 @@ async function unregister() {
   win = null;
   pageReady = false;
   pendingSends.length = 0;
+  wantVisible = false;
   panel = null;
   panelLoading = null;
   miniPanel = null;
