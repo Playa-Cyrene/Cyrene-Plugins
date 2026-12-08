@@ -272,18 +272,44 @@ const SHOTS_KEEP = 20;
 const SHOT_NAME_RE = /^(screen|self)-.+\.png$/i;
 
 /**
+ * 还在等评价的截图路径。
+ *
+ * pendingReview / reviewBacklog 里的路径会被 Prompt Provider 下一轮继续要求 Read，
+ * 文件被清理掉，这条待办就永远补不上了——所以清理时必须整批保住，不能只保最新那张。
+ */
+function unresolvedShotPaths() {
+  const list = [];
+  if (pendingReview && pendingReview.path) list.push(pendingReview.path);
+  for (const item of reviewBacklog) {
+    if (item && item.path) list.push(item.path);
+  }
+  return list;
+}
+
+/**
  * 只留最近 keep 张截图。
- * protect 传当前待评价的那张——评测还没看图，先别把它删了。
+ *
+ * protect 可以传单个路径或路径数组；未评价的那些（pendingReview / reviewBacklog）
+ * 一律自动保护，不需要调用方逐个记得传。
  */
 function pruneShots(keep = SHOTS_KEEP, protect = "") {
   try {
     const dir = shotsDir();
-    const protectName = protect ? path.basename(protect) : "";
+    const protectedNames = new Set();
+    for (const p of unresolvedShotPaths()) protectedNames.add(path.basename(String(p)));
+    for (const p of Array.isArray(protect) ? protect : [protect]) {
+      if (p) protectedNames.add(path.basename(String(p)));
+    }
+
     const items = [];
+    let presentProtected = 0;
     for (const name of fs.readdirSync(dir)) {
       // 不是本插件生成的图就不碰：删别人的项目图是不可逆的
       if (!SHOT_NAME_RE.test(name)) continue;
-      if (name === protectName) continue;
+      if (protectedNames.has(name)) {
+        presentProtected += 1;
+        continue;
+      }
       const full = path.join(dir, name);
       let mtime = 0;
       try {
@@ -293,9 +319,9 @@ function pruneShots(keep = SHOTS_KEEP, protect = "") {
       }
       items.push({ full, mtime });
     }
-    // 新的排前面；protect 那张已经排除，剩下的从第 keep 张开始删
+    // 新的排前面；受保护的已经排除，剩下的从第 keep 张开始删
     items.sort((a, b) => b.mtime - a.mtime);
-    for (const item of items.slice(Math.max(0, keep - (protectName ? 1 : 0)))) {
+    for (const item of items.slice(Math.max(0, keep - presentProtected))) {
       try {
         fs.unlinkSync(item.full);
       } catch {
@@ -311,6 +337,47 @@ function pruneShots(keep = SHOTS_KEEP, protect = "") {
 
 function isAlive() {
   return !!(win && !win.isDestroyed());
+}
+
+/**
+ * 页面加载完之前，webContents.send() 不会报错，但渲染层的监听还没挂上，
+ * 指令就这么掉在地上了。
+ *
+ * isAlive() 只看 BrowserWindow 还在不在，覆盖不到「win 已赋值、loadFile() 还没完成」
+ * 这一段；自动开窗 / 重建期间正好来一条 say 或 play，就会「回报成功但没显示」。
+ * 所以窗口活着但页面没 ready 时先排队，did-finish-load 之后再补发。
+ */
+const pendingSends = [];
+const PENDING_SENDS_MAX = 32;
+let pageReady = false;
+
+function flushPendingSends() {
+  while (pendingSends.length) {
+    const item = pendingSends.shift();
+    // 窗口换了一茬，旧指令不要补到新页面上
+    if (!isAlive() || item.win !== win) continue;
+    try {
+      item.win.webContents.send(item.channel, item.payload);
+    } catch {
+      /* 刚好关掉了，这条就丢 */
+    }
+  }
+}
+
+/** 发给桌宠页面的唯一入口：页面就绪前先排队，就绪后统一补发。 */
+function sendToPet(channel, payload) {
+  if (!isAlive()) return false;
+  if (!pageReady) {
+    if (pendingSends.length >= PENDING_SENDS_MAX) pendingSends.shift();
+    pendingSends.push({ channel, payload, win });
+    return true;
+  }
+  try {
+    win.webContents.send(channel, payload);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function showWindow() {
@@ -404,6 +471,13 @@ async function ensureWindow({ show = true } = {}) {
     });
 
     win = created;
+    // 新窗口的页面还没加载，先别往里发指令
+    pageReady = false;
+    created.webContents.once("did-finish-load", () => {
+      if (win !== created) return;
+      pageReady = true;
+      flushPendingSends();
+    });
 
     try {
       created.setAlwaysOnTop(true, "screen-saver");
@@ -429,7 +503,12 @@ async function ensureWindow({ show = true } = {}) {
     });
 
     created.on("closed", () => {
-      if (win === created) win = null;
+      if (win === created) {
+        win = null;
+        pageReady = false;
+        // 这些指令属于刚关掉的那个页面，别在下一个窗口上补发
+        pendingSends.length = 0;
+      }
     });
 
     created.once("ready-to-show", () => {
@@ -438,6 +517,11 @@ async function ensureWindow({ show = true } = {}) {
     });
 
     await created.loadFile(ENTRY_HTML);
+    // did-finish-load 是主路径；这里再兜一次，防止个别驱动上事件没等到
+    if (win === created && !pageReady) {
+      pageReady = true;
+      flushPendingSends();
+    }
 
     // 透明窗在个别驱动上不会触发 ready-to-show，这里兜一层，保证叫得出来
     if (show) {
@@ -824,13 +908,7 @@ function configPayload() {
 /** 把最新配置推给桌宠窗口、设置面板和右键快捷面板。 */
 function broadcastConfig() {
   const payload = configPayload();
-  if (isAlive()) {
-    try {
-      win.webContents.send(ch("config"), payload);
-    } catch {
-      /* 忽略 */
-    }
-  }
+  sendToPet(ch("config"), payload);
   if (panel && !panel.isDestroyed()) {
     try {
       panel.webContents.send(ch("config-changed"), payload);
@@ -1106,12 +1184,8 @@ function installIpc(ctx) {
     }
     if (action === "chat-show" || action === "chat-clear") {
       if (!isAlive()) return { ok: false, message: "桌宠窗口没开" };
-      try {
-        win.webContents.send(ch("chat"), { action: action === "chat-clear" ? "clear" : "show" });
-        return { ok: true };
-      } catch (e) {
-        return { ok: false, message: e && e.message ? e.message : String(e) };
-      }
+      sendToPet(ch("chat"), { action: action === "chat-clear" ? "clear" : "show" });
+      return { ok: true };
     }
     if (action === "voice-test") {
       if (!isAlive()) {
@@ -1206,7 +1280,19 @@ function installIpc(ctx) {
   });
 
   // 渲染层脚本就绪：把当前配置推一遍，免得它用默认值跑
-  add("ready", () => {
+  add("ready", (event) => {
+    // 这一下才算「页面真的在听」：renderer 顶层已经挂完监听并发出 ready。
+    // 之前排队的 say / play 现在补发，再推一份最新配置。
+    if (
+      event &&
+      event.sender &&
+      win &&
+      !win.isDestroyed() &&
+      event.sender === win.webContents
+    ) {
+      pageReady = true;
+      flushPendingSends();
+    }
     broadcastConfig();
   });
   } catch (e) {
@@ -1242,13 +1328,7 @@ function removeIpc() {
 /* ------------------------------------------------------- 画面指令 */
 
 function say(payload) {
-  if (!isAlive()) return false;
-  try {
-    win.webContents.send(ch("say"), payload);
-    return true;
-  } catch {
-    return false;
-  }
+  return sendToPet(ch("say"), payload);
 }
 
 /**
@@ -1259,12 +1339,7 @@ function say(payload) {
  * 所以单独发一条指令，只有用户真的要求静音时才发。
  */
 function stopVoiceNow() {
-  if (!isAlive()) return;
-  try {
-    win.webContents.send(ch("voice-stop"), {});
-  } catch {
-    /* 忽略 */
-  }
+  sendToPet(ch("voice-stop"), {});
 }
 
 /** 语音与聊天窗状态，给工具和面板用。 */
@@ -1290,13 +1365,7 @@ function speakNow({ text, ms = 0, mode = "auto" }) {
 }
 
 function play(name) {
-  if (!isAlive()) return false;
-  try {
-    win.webContents.send(ch("play"), { name: String(name || "random") });
-    return true;
-  } catch {
-    return false;
-  }
+  return sendToPet(ch("play"), { name: String(name || "random") });
 }
 
 function setClickThrough(on) {
@@ -1305,7 +1374,7 @@ function setClickThrough(on) {
   if (isAlive()) {
     try {
       win.setIgnoreMouseEvents(next, { forward: true });
-      win.webContents.send(ch("click-through"), { on: next });
+      sendToPet(ch("click-through"), { on: next });
     } catch {
       /* 忽略 */
     }
@@ -1502,8 +1571,8 @@ async function watchOnce({ notify = null, evaluate = null, manual = false } = {}
   // 抓完先给个反馈，让人知道读屏在工作；这条走气泡，别占聊天窗
   if (wantEvaluate) speakNow({ text: "人家瞄一眼你的屏幕……", ms: 2600, mode: "bubble" });
 
-  // 只留最近若干张，待评价的那张先保着
-  pruneShots(SHOTS_KEEP, pendingReview ? pendingReview.path : shot.path);
+  // 只留最近若干张；pendingReview / reviewBacklog 里的会由 pruneShots 自动保住
+  pruneShots();
 
   log("读屏抓了一张", shot.path, shouldReview ? "(等评价)" : wantEvaluate ? "(只截图，不送对话)" : "");
 
@@ -1817,6 +1886,7 @@ function buildTools() {
         if (!shot.ok) return `这次没截成：${shot.message || "原因不明"}`;
         // 手动抓屏也纳入留存上限，不然按几次就堆一堆
         pruneShots(SHOTS_KEEP, shot.path);
+        // 注意：待评价的图由 pruneShots 自己保，不用调用方逐个传
         return [
           "屏幕截图已经存好：",
           shot.path,
@@ -2312,6 +2382,8 @@ async function unregister() {
     }
   }
   win = null;
+  pageReady = false;
+  pendingSends.length = 0;
   panel = null;
   panelLoading = null;
   miniPanel = null;
