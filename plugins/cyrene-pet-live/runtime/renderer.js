@@ -15,6 +15,7 @@ const PET = window.cyrenePet || {
   onSay() {},
   onPlay() {},
   onClickThrough() {},
+  onVoiceStop() {},
   onConfig() {},
   onChat() {},
   ready() {},
@@ -439,11 +440,11 @@ function bindInput() {
     down = false;
     PET.dragEnd();
     if (moved) return;
-    // 聊天窗开着时，点窗外那一片先把它收起来（README 里写过这一条）；
-    // 点在窗内留着，方便看完最后一条再走。没开窗才播个动作。
-    const overChat = !!(chatEl && e && e.target && chatEl.contains(e.target));
-    if (chatEl && chatEl.classList.contains("show") && !overChat) {
-      hideChatWindow();
+    // 聊天窗开着时，点击只用来查看内容或把它收起来，不再播动作：
+    // 播动作会顺手追加一句台词，反而把用户正在看的消息挤掉。
+    if (chatEl && chatEl.classList.contains("show")) {
+      const overChat = !!(e && e.target && chatEl.contains(e.target));
+      if (!overChat) hideChatWindow();
       return;
     }
     play("random");
@@ -544,12 +545,10 @@ function applyConfig(payload) {
   if (payload.chatMaxMessages != null) chatMaxMessages = clampNum(payload.chatMaxMessages, 1, 20, chatMaxMessages);
 
   if (payload.voiceEnabled != null) {
-    const nextVoice = !!payload.voiceEnabled;
-    // 收到明确的 false 就掐掉正在念的那条，别等它念完。
-    // 只看「从开切到关」不够：试听是 forceVoice 起来的，不改变 voiceEnabled，
-    // 那时再点一键静音，前后都是关，旧写法放不掉这一句。
-    if (!nextVoice) stopSpeaking();
-    voiceEnabled = nextVoice;
+    // 这里只改开关。正在念的那一条要不要停，由单独的 voice-stop 指令决定：
+    // 配置快照里的 voiceEnabled 常常一直是 false，靠它判断会在
+    // 「正在试听 + 顺手抓了张屏」时把试听掐断。
+    voiceEnabled = !!payload.voiceEnabled;
   }
   if (payload.voiceRate != null) voiceRate = clampNum(payload.voiceRate, 0.5, 2, 1);
   if (payload.voiceVolume != null) voiceVolume = clampNum(payload.voiceVolume, 0, 1, 1);
@@ -601,6 +600,14 @@ function bindHostMessages() {
 
   // 宿主改了配置
   PET.onConfig((payload) => applyConfig(payload));
+
+  // 用户明确要求静音：立刻停掉正在念的那一条（含试听）
+  if (typeof PET.onVoiceStop === "function") {
+    PET.onVoiceStop(() => {
+      stopSpeaking();
+      mark("voice-stopped");
+    });
+  }
 }
 
 async function boot() {

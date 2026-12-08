@@ -110,6 +110,13 @@ let miniPanel = null;
 let miniLoading = null;
 /** 读屏定时器 */
 let watchTimer = 0;
+/**
+ * 自动抓屏的代次。关闭读屏或停用插件时 +1：
+ * 已经在等桌面截图接口返回的那一次抓屏，回来时发现自己过期就不落盘、不入队。
+ */
+let watchGeneration = 0;
+/** 插件是否还在跑。unregister 之后进行中的抓屏一律作废。 */
+let pluginAlive = true;
 /** 最近一次自动抓屏的结果，供提示词与面板读取 */
 let lastShot = null;
 /** 抓了图还没评价的那一条：{ path, at, asked } */
@@ -1025,6 +1032,8 @@ function installIpc(ctx) {
 
     if (Object.keys(mediaPatch).length) {
       saveConfig(mediaPatch);
+      // 用户明确点了静音：单独发一条停止指令，别只靠广播里的 voiceEnabled
+      if (mediaPatch.voiceEnabled === false) stopVoiceNow();
       broadcastConfig();
     }
 
@@ -1076,7 +1085,8 @@ function installIpc(ctx) {
       return { ok: true, config: configSnapshot() };
     }
     if (action === "watch-now") {
-      const r = await watchOnce({ notify: true, evaluate: true });
+      // manual: 用户主动点的，读屏开关关着也照抓、照建待办
+      const r = await watchOnce({ notify: true, evaluate: true, manual: true });
       // 同上：缺 alive / visible / version，点一次「现在看一次」面板就会误判
       return r.ok ? { ok: true, path: r.path, config: configSnapshot() } : { ok: false, message: r.message };
     }
@@ -1241,6 +1251,22 @@ function say(payload) {
   }
 }
 
+/**
+ * 显式静音：让渲染层立刻掐掉正在念的那一条（含「试听一句」）。
+ *
+ * 不能靠广播里的 voiceEnabled: false 判断——配置快照本来就一直是 false，
+ * 一次与语音无关的广播（调大小、抓屏）也会带上它，那样会把正在试听的声音掐断。
+ * 所以单独发一条指令，只有用户真的要求静音时才发。
+ */
+function stopVoiceNow() {
+  if (!isAlive()) return;
+  try {
+    win.webContents.send(ch("voice-stop"), {});
+  } catch {
+    /* 忽略 */
+  }
+}
+
 /** 语音与聊天窗状态，给工具和面板用。 */
 function voiceSummary() {
   return {
@@ -1292,7 +1318,7 @@ function setClickThrough(on) {
 
 /* ------------------------------------------------------------ 截图 */
 
-async function grabScreen({ width = 1280, height = 720, screenIndex = 0 } = {}) {
+async function grabScreen({ width = 1280, height = 720, screenIndex = 0, abort = null } = {}) {
   try {
     const { desktopCapturer } = electron();
     const sources = await desktopCapturer.getSources({
@@ -1304,6 +1330,10 @@ async function grabScreen({ width = 1280, height = 720, screenIndex = 0 } = {}) 
       fetchWindowIcons: false,
     });
     if (!sources.length) return { ok: false, message: "没有拿到任何屏幕源" };
+
+    // 等截图接口的这段时间里读屏可能已经被关掉 / 插件被停用：
+    // 落盘前再问一次，作废就不写文件了。
+    if (typeof abort === "function" && abort()) return { ok: false, message: "抓屏已作废", aborted: true };
 
     const src = sources[Math.min(Math.max(0, Number(screenIndex) || 0), sources.length - 1)];
     const png = src.thumbnail.toPNG();
@@ -1397,16 +1427,32 @@ function safeJson(value) {
  * 插件自己的 LLM 服务只吃纯文本，塞不进图片，
  * 所以产物是「一张图 + 一条待办」，由下一轮对话里的昔涟自己 Read 看图、再开口评价。
  */
-async function watchOnce({ notify = null, evaluate = null } = {}) {
+async function watchOnce({ notify = null, evaluate = null, manual = false } = {}) {
   if (!isAlive()) return { ok: false, message: "桌宠窗口没开" };
+  // 自动抓屏只在这一次的代次还有效时才算数：
+  // 关闭读屏会让 watchGeneration 前进，回来就作废；手动点的那次不受它影响。
+  const generation = watchGeneration;
+  const expired = () => !pluginAlive || (!manual && generation !== watchGeneration);
   const shot = await grabScreen({
     width: cfg.watchWidth,
     height: cfg.watchHeight,
     screenIndex: 0,
+    abort: expired,
   });
   if (!shot.ok) {
-    log("读屏抓屏失败", shot.message || "");
+    if (shot.aborted) log("这次抓屏作废了（读屏已关或插件已停）");
+    else log("读屏抓屏失败", shot.message || "");
     return shot;
+  }
+  // 落盘之后、建待办之前再核一次：别让一张已经过期的图进队列
+  if (expired()) {
+    log("这张截图作废了（读屏已关或插件已停）", shot.path);
+    try {
+      fs.unlinkSync(shot.path);
+    } catch {
+      /* 删不掉就留着，pruneShots 下次会清 */
+    }
+    return { ok: false, message: "抓屏已作废", aborted: true };
   }
 
   const wantEvaluate = evaluate == null ? cfg.watchEvaluate !== false : !!evaluate;
@@ -1445,8 +1491,12 @@ async function watchOnce({ notify = null, evaluate = null } = {}) {
       notify: wantNotify,
     };
   } else {
-    pendingReview = null;
-    reviewBacklog.length = 0;
+    // 这一张不送进对话，但它不能顺手清掉之前挂着的待办：
+    // 手动抓的 A 还在等评价时，定时器抓到一张不需要提醒的 B，
+    // 旧写法会把 A 和 backlog 一起丢掉，下一轮就什么都收不到了。
+    if (pendingReview && pendingReview.path === shot.path) {
+      pendingReview = reviewBacklog.length ? reviewBacklog.pop() : null;
+    }
   }
 
   // 抓完先给个反馈，让人知道读屏在工作；这条走气泡，别占聊天窗
@@ -1512,7 +1562,10 @@ function scheduleWatch() {
     watchTimer = 0;
   }
   if (!cfg.watchEnabled) {
-    log("读屏已关");
+    // 关掉读屏就把代次推进一格：已经在等截图接口的那一次回来时会发现自己过期，
+    // 既不落盘也不建待办，下一轮对话不会突然冒出这张图。
+    watchGeneration += 1;
+    log("读屏已关，进行中的抓屏作废");
     return;
   }
 
@@ -1730,6 +1783,10 @@ function buildTools() {
           const w = await ensureWindow();
           if (!w) return "桌面窗口没起得来。";
           await new Promise((r) => setTimeout(r, 900));
+        } else if (!win.isVisible()) {
+          // 窗口还在但被藏起来了：先请她出来，否则动作演在看不见的地方
+          showWindow();
+          await new Promise((r) => setTimeout(r, 300));
         }
         const ok = play(action);
         return ok ? "她演了一下。" : "没送到桌宠窗口。";
@@ -1902,7 +1959,8 @@ function buildTools() {
         const a = args || {};
 
         if (a.grabNow) {
-          const r = await watchOnce({ notify: true, evaluate: true });
+          // 工具主动抓的这一张也按手动算：读屏关着也要照抓照建待办
+          const r = await watchOnce({ notify: true, evaluate: true, manual: true });
           if (!r.ok) return `这次没抓成：${r.message || "原因不明"}`;
           return [
             "抓好了：",
@@ -1974,6 +2032,8 @@ function buildTools() {
 
         if (Object.keys(patch).length) {
           saveConfig(patch);
+          // enabled: false 是明确要求静音，连同正在试听的一起停掉
+          if (patch.voiceEnabled === false) stopVoiceNow();
           broadcastConfig();
         }
 
@@ -2075,7 +2135,28 @@ function buildTools() {
 
 /* ------------------------------------------------------------ 生命周期 */
 
+/**
+ * 进程级的「上一个实例怎么收摊」钩子。
+ *
+ * 插件刷新会清掉模块缓存，旧实例的 win / panel / 定时器都还挂在进程里，
+ * 新实例却是从 win = null 开始的。只清 IPC 监听不够——旧桌宠窗口还在，
+ * 开着读屏的话它的定时器还会继续截图。所以注册前先把上一个实例收掉。
+ */
+const DISPOSE_KEY = "__cyrenePetLiveDispose";
+
 async function register(ctx) {
+  // 同进程里如果还有上一个实例，先让它干净地退出
+  try {
+    const prev = globalThis[DISPOSE_KEY];
+    if (typeof prev === "function") {
+      log("发现上一个实例，先清理");
+      await prev();
+    }
+  } catch (e) {
+    log("清理上一个实例失败", e && e.message ? e.message : String(e));
+  }
+
+  pluginAlive = true;
   currentCtx = ctx;
   cfg = loadConfig(ctx);
   log("启用", safeJson(cfg));
@@ -2175,9 +2256,22 @@ async function register(ctx) {
   } catch {
     /* 忽略 */
   }
+
+  // 让「下一个实例」能找到这一份的收摊方式（插件刷新时走的就是这条路）
+  globalThis[DISPOSE_KEY] = () => unregister();
 }
 
 async function unregister() {
+  // 先给进行中的抓屏打上作废标记，再清定时器
+  pluginAlive = false;
+  watchGeneration += 1;
+  if (globalThis[DISPOSE_KEY]) {
+    try {
+      delete globalThis[DISPOSE_KEY];
+    } catch {
+      globalThis[DISPOSE_KEY] = undefined;
+    }
+  }
   if (bootTimer) {
     clearTimeout(bootTimer);
     bootTimer = 0;

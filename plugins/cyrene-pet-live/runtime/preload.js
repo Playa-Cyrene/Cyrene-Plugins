@@ -66,6 +66,11 @@ contextBridge.exposeInMainWorld("cyrenePet", {
     subscribe("config", handler);
   },
 
+  /** 订阅「用户明确要求静音」：立刻停掉正在念的那一条 */
+  onVoiceStop(handler) {
+    subscribe("voice-stop", handler);
+  },
+
   /** 订阅聊天窗指令：{ action: "show" | "clear" } */
   onChat(handler) {
     subscribe("chat", handler);
