@@ -187,6 +187,14 @@
       "zip": "https://gitee.com/playa0/cyrene-plugins/raw/main/zips/cyrene-blender-0.1.1.zip",
       "sha256": "ca1990fb32799f94f289d5dbf03828307b6c52afa7cc7870a82db4fce17a0859",
       "downloads": 0
+    },
+    {
+      "id": "cyrene-pet-live",
+      "name": "昔涟 · 桌面 Live2D 桌宠",
+      "version": "0.6.2",
+      "description": "把昔涟的 Live2D 模型放到桌面上：透明置顶窗、会呼吸眨眼，右键出快捷设置，读屏评价在头顶聊天窗里说出来，还能开语音朗读。",
+      "author": "ripple",
+      "homepage": "https://gitee.com/playa0/cyrene-plugins/tree/main/plugins/cyrene-pet-live"
     }
   ]
 }

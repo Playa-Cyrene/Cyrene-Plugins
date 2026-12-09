@@ -1,0 +1,867 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';"
+    />
+    <title>昔涟 · 桌宠设置</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+        user-select: none;
+      }
+
+      :root {
+        --pink: #f2a3c7;
+        --pink-deep: #d4709c;
+        --pink-soft: rgba(242, 163, 199, 0.16);
+        --ink: #f6eef4;
+        --ink-dim: rgba(246, 238, 244, 0.58);
+        --card: rgba(255, 255, 255, 0.055);
+        --line: rgba(242, 163, 199, 0.22);
+      }
+
+      html,
+      body {
+        height: 100%;
+      }
+
+      body {
+        background: radial-gradient(120% 90% at 18% 0%, #35233c 0%, #211728 48%, #17111c 100%);
+        color: var(--ink);
+        font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+        font-size: 13px;
+        overflow: hidden;
+      }
+
+      .app {
+        height: 100%;
+        padding: 20px 22px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        overflow-y: auto;
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        gap: 13px;
+      }
+
+      .avatar {
+        width: 44px;
+        height: 44px;
+        flex: 0 0 44px;
+        border-radius: 15px;
+        display: grid;
+        place-items: center;
+        font-size: 19px;
+        color: #7a3a5c;
+        background: linear-gradient(145deg, #ffe6f2, #f4b3d1);
+        box-shadow: 0 6px 18px rgba(212, 112, 156, 0.32);
+      }
+
+      h1 {
+        font-size: 15.5px;
+        font-weight: 600;
+        letter-spacing: 0.4px;
+      }
+
+      .sub {
+        margin-top: 3px;
+        font-size: 11px;
+        color: var(--ink-dim);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 13px;
+        padding: 13px 15px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+
+      .row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .row label {
+        font-size: 13px;
+        letter-spacing: 0.3px;
+      }
+
+      .val {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--pink);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .muted {
+        font-size: 11.5px;
+        color: var(--ink-dim);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .hint {
+        font-size: 10.5px;
+        line-height: 1.55;
+        color: var(--ink-dim);
+      }
+
+      /* ---------------- 滑块 ---------------- */
+      input[type="range"] {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 100%;
+        height: 22px;
+        background: transparent;
+        cursor: pointer;
+      }
+
+      input[type="range"]::-webkit-slider-runnable-track {
+        height: 6px;
+        border-radius: 999px;
+        background: linear-gradient(90deg, rgba(242, 163, 199, 0.52), rgba(242, 163, 199, 0.16));
+      }
+
+      input[type="range"]::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        width: 17px;
+        height: 17px;
+        margin-top: -5.5px;
+        border-radius: 50%;
+        background: #fff2f8;
+        border: 2px solid var(--pink-deep);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+        transition: transform 0.12s ease;
+      }
+
+      input[type="range"]:active::-webkit-slider-thumb {
+        transform: scale(1.12);
+      }
+
+      /* ---------------- 按钮 / 输入 ---------------- */
+      .quick {
+        display: flex;
+        gap: 7px;
+      }
+
+      button {
+        flex: 1;
+        padding: 8px 4px;
+        font-size: 12px;
+        font-family: inherit;
+        color: var(--ink);
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        cursor: pointer;
+        transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+      }
+
+      button:hover {
+        background: var(--pink-soft);
+        border-color: rgba(242, 163, 199, 0.45);
+      }
+
+      button:active {
+        transform: translateY(1px);
+      }
+
+      button.on {
+        background: rgba(242, 163, 199, 0.28);
+        border-color: var(--pink);
+        color: #ffeaf4;
+      }
+
+      /* 开关样式的按钮：不占满整行，贴在行尾 */
+      button.switch {
+        flex: 0 0 auto;
+        padding: 5px 11px;
+        font-size: 11.5px;
+        border-radius: 999px;
+      }
+
+      button.primary {
+        background: linear-gradient(135deg, rgba(242, 163, 199, 0.42), rgba(212, 112, 156, 0.34));
+        border-color: rgba(242, 163, 199, 0.6);
+        font-weight: 600;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 7px;
+      }
+
+      .num {
+        width: 62px;
+        padding: 5px 7px;
+        font-size: 12px;
+        font-family: inherit;
+        font-variant-numeric: tabular-nums;
+        text-align: right;
+        color: var(--pink);
+        background: rgba(0, 0, 0, 0.22);
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        outline: none;
+      }
+
+      .num:focus {
+        border-color: var(--pink);
+      }
+
+      /* 音色下拉 */
+      select.pick {
+        width: 62%;
+        padding: 5px 7px;
+        font-size: 11.5px;
+        font-family: inherit;
+        color: var(--ink);
+        background: rgba(0, 0, 0, 0.24);
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        outline: none;
+        cursor: pointer;
+      }
+
+      select.pick:focus {
+        border-color: var(--pink);
+      }
+
+      select.pick option {
+        background: #241a2b;
+        color: #f6eef4;
+      }
+
+      footer {
+        margin-top: auto;
+        padding-top: 2px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      .ghost {
+        width: 100%;
+        padding: 9px;
+        background: transparent;
+        color: var(--ink-dim);
+        border-style: dashed;
+      }
+
+      .ghost:hover {
+        color: var(--ink);
+      }
+
+      #status {
+        font-size: 11px;
+        line-height: 1.5;
+        color: var(--pink);
+        min-height: 16px;
+        letter-spacing: 0.2px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <header>
+        <div class="avatar">♪</div>
+        <div>
+          <h1>昔涟 · 桌宠设置</h1>
+          <div class="sub" id="subInfo">正在读取…</div>
+        </div>
+      </header>
+
+      <section class="card">
+        <div class="row">
+          <label>整体大小</label>
+          <span class="val" id="scaleVal">100%</span>
+        </div>
+        <input id="scale" type="range" min="35" max="300" step="1" value="100" />
+        <div class="hint">窗口和模型一起缩放，拖到头再松手，她会按新尺寸重新站好</div>
+        <div class="quick">
+          <button data-scale="0.6">小</button>
+          <button data-scale="1">标准</button>
+          <button data-scale="1.4">大</button>
+          <button data-scale="1.9">特大</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <label>模型缩放</label>
+          <span class="val" id="zoomVal">100%</span>
+        </div>
+        <input id="zoom" type="range" min="30" max="250" step="1" value="100" />
+        <div class="hint">只改人物本体大小，窗口不变；超过 100% 会稍微裁到边缘，拖动即时生效</div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <label>精确尺寸</label>
+          <span class="muted" id="sizeVal">460 × 580</span>
+        </div>
+        <div class="row">
+          <span class="muted">宽</span>
+          <input id="wInput" class="num" type="number" min="160" max="2000" step="10" value="460" />
+        </div>
+        <div class="row">
+          <span class="muted">高</span>
+          <input id="hInput" class="num" type="number" min="180" max="2000" step="10" value="580" />
+        </div>
+        <button id="btnApplySize" class="primary">应用这个尺寸</button>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <label>窗口</label>
+          <span class="muted" id="stateVal">—</span>
+        </div>
+        <div class="grid">
+          <button id="btnShow">显示她</button>
+          <button id="btnHide">先藏起来</button>
+          <button id="btnResetPos">复位位置</button>
+          <button id="btnThrough">鼠标穿透</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <label>聊天窗口</label>
+          <button id="btnChat" class="switch on">聊天窗：开</button>
+        </div>
+        <div class="hint">她的话在角色上方累积成小窗，比单条气泡留得久</div>
+        <div class="row">
+          <span class="muted">停留</span>
+          <span class="val" id="chatHoldVal">24 秒</span>
+        </div>
+        <input id="chatHold" type="range" min="4" max="120" step="2" value="24" />
+        <div class="quick">
+          <button data-hold="10">10 秒</button>
+          <button data-hold="24">24 秒</button>
+          <button data-hold="60">1 分</button>
+          <button data-hold="180" data-max="1">长留</button>
+        </div>
+        <div class="grid">
+          <button id="btnChatClear">清空聊天窗</button>
+          <button id="btnChatShow">现在显示</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <label>语音</label>
+          <button id="btnVoice" class="switch">语音：关</button>
+        </div>
+        <div class="hint">用系统朗读把她的话念出来，离线可用</div>
+        <div class="row">
+          <span class="muted">语速</span>
+          <span class="val" id="rateVal">1.0×</span>
+        </div>
+        <input id="rate" type="range" min="50" max="200" step="5" value="100" />
+        <div class="row">
+          <span class="muted">音量</span>
+          <span class="val" id="volVal">100%</span>
+        </div>
+        <input id="vol" type="range" min="0" max="100" step="5" value="100" />
+        <div class="row">
+          <span class="muted">音色</span>
+          <select id="voiceSel" class="pick"></select>
+        </div>
+        <div class="grid">
+          <button id="btnVoiceTest">试听一句</button>
+          <button id="btnVoiceOff" class="switch">一键静音</button>
+        </div>
+        <div class="hint" id="voiceInfo">—</div>
+      </section>
+
+      <section class="card">
+        <div class="row">
+          <label>读屏</label>
+          <button id="btnWatch" class="switch">关闭中</button>
+        </div>
+        <div class="hint">开着时按间隔帮你截一张屏，昔涟在对话里就能看见你在做什么</div>
+
+        <div class="row">
+          <span class="muted">间隔</span>
+          <span class="val" id="intervalVal">5 分钟</span>
+        </div>
+        <input id="interval" type="range" min="1" max="60" step="1" value="5" />
+        <div class="quick">
+          <button data-min="1">1 分</button>
+          <button data-min="5">5 分</button>
+          <button data-min="10">10 分</button>
+          <button data-min="30">30 分</button>
+        </div>
+
+        <div class="row">
+          <span class="muted">截图尺寸</span>
+          <span class="muted" id="shotVal">1280 × 720</span>
+        </div>
+        <div class="row">
+          <span class="muted">宽</span>
+          <input id="wShot" class="num" type="number" min="320" max="3840" step="80" value="1280" />
+        </div>
+        <div class="row">
+          <span class="muted">高</span>
+          <input id="hShot" class="num" type="number" min="200" max="2160" step="80" value="720" />
+        </div>
+
+        <div class="grid">
+          <button id="btnShotNow">现在看一次</button>
+          <button id="btnNotify" class="switch on">对话提醒：开</button>
+        </div>
+        <div class="grid">
+          <button id="btnEvaluate" class="switch on">看图评价：开</button>
+          <button id="btnWatchOff" class="switch">一键关掉读屏</button>
+        </div>
+        <div class="hint" id="watchInfo">还没抓过</div>
+      </section>
+
+      <footer>
+        <div id="status"></div>
+        <button id="btnResetSize" class="ghost">恢复默认大小</button>
+      </footer>
+    </div>
+
+    <script>
+      const api = window.petSettings;
+      const BASE_W = 460;
+      const BASE_H = 580;
+
+      const el = {
+        sub: document.getElementById("subInfo"),
+        scale: document.getElementById("scale"),
+        scaleVal: document.getElementById("scaleVal"),
+        zoom: document.getElementById("zoom"),
+        zoomVal: document.getElementById("zoomVal"),
+        sizeVal: document.getElementById("sizeVal"),
+        wInput: document.getElementById("wInput"),
+        hInput: document.getElementById("hInput"),
+        stateVal: document.getElementById("stateVal"),
+        status: document.getElementById("status"),
+        through: document.getElementById("btnThrough"),
+        // 读屏
+        btnWatch: document.getElementById("btnWatch"),
+        interval: document.getElementById("interval"),
+        intervalVal: document.getElementById("intervalVal"),
+        wShot: document.getElementById("wShot"),
+        hShot: document.getElementById("hShot"),
+        shotVal: document.getElementById("shotVal"),
+        btnNotify: document.getElementById("btnNotify"),
+        btnEvaluate: document.getElementById("btnEvaluate"),
+        btnWatchOff: document.getElementById("btnWatchOff"),
+        watchInfo: document.getElementById("watchInfo"),
+        // 聊天窗
+        btnChat: document.getElementById("btnChat"),
+        chatHold: document.getElementById("chatHold"),
+        chatHoldVal: document.getElementById("chatHoldVal"),
+        btnChatClear: document.getElementById("btnChatClear"),
+        btnChatShow: document.getElementById("btnChatShow"),
+        // 语音
+        btnVoice: document.getElementById("btnVoice"),
+        rate: document.getElementById("rate"),
+        rateVal: document.getElementById("rateVal"),
+        vol: document.getElementById("vol"),
+        volVal: document.getElementById("volVal"),
+        voiceSel: document.getElementById("voiceSel"),
+        btnVoiceTest: document.getElementById("btnVoiceTest"),
+        btnVoiceOff: document.getElementById("btnVoiceOff"),
+        voiceInfo: document.getElementById("voiceInfo"),
+      };
+
+      let zoomTimer = 0;
+      let pendingZoom = null;
+
+      function note(text) {
+        el.status.textContent = text || "";
+      }
+
+      /* ---------------- 音色列表 ---------------- */
+      let voiceCache = [];
+      /** 最近一次从配置里拿到的音色名：音色晚到时用它把选择补回来。 */
+      let wantedVoice = "";
+
+      function loadVoiceList() {
+        try {
+          voiceCache = window.speechSynthesis ? window.speechSynthesis.getVoices() || [] : [];
+        } catch {
+          voiceCache = [];
+        }
+        return voiceCache;
+      }
+
+      function ensureVoiceOptions(current) {
+        if (current != null) wantedVoice = current || "";
+        loadVoiceList();
+        const sel = el.voiceSel;
+        if (!sel) return;
+
+        const want = wantedVoice;
+        const sig = voiceCache.map((v) => `${v.name}|${v.lang}`).join(";") + "#" + want;
+        if (sel.dataset.sig === sig) return;
+        sel.dataset.sig = sig;
+
+        sel.innerHTML = "";
+        const auto = document.createElement("option");
+        auto.value = "";
+        auto.textContent = "自动（中文优先）";
+        sel.appendChild(auto);
+
+        const zh = voiceCache.filter(
+          (v) => /^zh/i.test(v.lang || "") || /chinese|huihui|xiaoxiao|yaoyao|kangkang|hanhan/i.test(v.name || ""),
+        );
+        const others = voiceCache.filter((v) => !zh.includes(v));
+
+        for (const v of zh.concat(others)) {
+          const o = document.createElement("option");
+          o.value = v.name;
+          o.textContent = `${v.name}（${v.lang || "?"}）`;
+          sel.appendChild(o);
+        }
+
+        sel.value = want;
+        if (sel.value !== want) sel.value = "";
+
+        el.voiceInfo.textContent = voiceCache.length
+          ? `系统里有 ${voiceCache.length} 个音色，中文 ${zh.length} 个`
+          : "系统里没读到音色，语音可能不可用";
+      }
+
+      try {
+        loadVoiceList();
+        // 首次 getVoices() 常常是空的，音色稍后才到；
+        // 只更新缓存的话下拉框会一直空着，这里要顺手把选项和文字重建一遍。
+        if (window.speechSynthesis) {
+          window.speechSynthesis.onvoiceschanged = () => {
+            const picked = el.voiceSel ? el.voiceSel.value : "";
+            ensureVoiceOptions(picked || wantedVoice);
+          };
+        }
+      } catch {
+        /* 忽略 */
+      }
+
+      function paint(cfg) {
+        if (!cfg) return;
+        const scalePct = Math.round((Number(cfg.width) / BASE_W) * 100);
+        const zoomPct = Math.round(Number(cfg.zoom != null ? cfg.zoom : cfg.modelZoom || 1) * 100);
+
+        if (document.activeElement !== el.scale) el.scale.value = String(Math.min(300, Math.max(35, scalePct)));
+        if (document.activeElement !== el.zoom) el.zoom.value = String(Math.min(250, Math.max(30, zoomPct)));
+
+        el.scaleVal.textContent = scalePct + "%";
+        el.zoomVal.textContent = zoomPct + "%";
+        el.sizeVal.textContent = `${cfg.width} × ${cfg.height}`;
+
+        if (document.activeElement !== el.wInput) el.wInput.value = String(cfg.width);
+        if (document.activeElement !== el.hInput) el.hInput.value = String(cfg.height);
+
+        el.through.classList.toggle("on", !!cfg.clickThrough);
+        el.through.textContent = cfg.clickThrough ? "穿透：开" : "鼠标穿透";
+
+        el.stateVal.textContent = cfg.alive ? (cfg.visible ? "桌宠在桌面上" : "窗口存在但隐藏") : "桌宠没开";
+
+        // ---- 读屏 ----
+        const everyMin = Math.max(1, Math.round((Number(cfg.intervalSec) || 300) / 60));
+        el.btnWatch.classList.toggle("on", !!cfg.enabled);
+        el.btnWatch.textContent = cfg.enabled ? "读屏：开" : "关闭中";
+
+        if (document.activeElement !== el.interval) {
+          el.interval.value = String(Math.min(60, Math.max(1, everyMin)));
+        }
+        el.intervalVal.textContent = everyMin + " 分钟";
+
+        const sw = cfg.watchWidth != null ? cfg.watchWidth : 1280;
+        const sh = cfg.watchHeight != null ? cfg.watchHeight : 720;
+        if (document.activeElement !== el.wShot) el.wShot.value = String(sw);
+        if (document.activeElement !== el.hShot) el.hShot.value = String(sh);
+        el.shotVal.textContent = `${sw} × ${sh}`;
+
+        el.btnNotify.classList.toggle("on", cfg.notify !== false);
+        el.btnNotify.textContent = cfg.notify !== false ? "对话提醒：开" : "对话提醒：关";
+
+        el.btnEvaluate.classList.toggle("on", cfg.evaluate !== false);
+        el.btnEvaluate.textContent = cfg.evaluate !== false ? "看图评价：开" : "看图评价：关";
+
+        el.watchInfo.textContent = cfg.pending
+          ? `待评价：${cfg.pending}（下一轮对话里她会看图说话）`
+          : cfg.lastPath
+            ? `最近一张：${cfg.lastPath}`
+            : "还没抓过。点「现在看一次」可以先试一张。";
+
+        // ---- 聊天窗口 ----
+        const hold = Math.max(4, Math.round(Number(cfg.chatHoldSec) || 24));
+        el.btnChat.classList.toggle("on", cfg.chatEnabled !== false);
+        el.btnChat.textContent = cfg.chatEnabled !== false ? "聊天窗：开" : "聊天窗：关";
+        if (document.activeElement !== el.chatHold) {
+          el.chatHold.value = String(Math.min(120, hold));
+        }
+        el.chatHoldVal.textContent = hold >= 120 ? "长留" : hold + " 秒";
+
+        // ---- 语音 ----
+        const rate = Number(cfg.voiceRate) || 1;
+        const vol = cfg.voiceVolume == null ? 1 : Number(cfg.voiceVolume);
+        el.btnVoice.classList.toggle("on", !!cfg.voiceEnabled);
+        el.btnVoice.textContent = cfg.voiceEnabled ? "语音：开" : "语音：关";
+        if (document.activeElement !== el.rate) el.rate.value = String(Math.round(rate * 100));
+        if (document.activeElement !== el.vol) el.vol.value = String(Math.round(vol * 100));
+        el.rateVal.textContent = rate.toFixed(1) + "×";
+        el.volVal.textContent = Math.round(vol * 100) + "%";
+
+        if (document.activeElement !== el.voiceSel) {
+          ensureVoiceOptions(cfg.voiceName || "");
+        }
+
+        el.sub.textContent = `v${cfg.version || "?"}　当前 ${cfg.width} × ${cfg.height}`;
+        if (cfg.alive === false) note("桌宠窗口现在没开，设置会留着，下次打开生效");
+      }
+
+      /** 立即提交（缩放这类不需要搬窗口的） */
+      async function submit(patch, label) {
+        if (!api) return;
+        try {
+          const r = await api.update(patch);
+          if (r && r.ok) {
+            paint(r.config);
+            if (label) note(label);
+          } else {
+            note((r && r.message) || "调整失败");
+          }
+        } catch (e) {
+          note(String(e && e.message ? e.message : e));
+        }
+      }
+
+      /* ---------- 整体大小：拖动只改数字，松手才提交 ---------- */
+      el.scale.addEventListener("input", () => {
+        el.scaleVal.textContent = el.scale.value + "%";
+      });
+
+      el.scale.addEventListener("change", () => {
+        const pct = Number(el.scale.value);
+        void submit({ scale: pct / 100 }, `正在按 ${pct}% 重新站好…`);
+      });
+
+      for (const btn of document.querySelectorAll("[data-scale]")) {
+        btn.addEventListener("click", () => {
+          const s = Number(btn.dataset.scale);
+          const pct = Math.round(s * 100);
+          el.scale.value = String(pct);
+          el.scaleVal.textContent = pct + "%";
+          void submit({ scale: s }, `正在按 ${pct}% 重新站好…`);
+        });
+      }
+
+      /* ---------- 模型缩放：拖动即时生效，带 90ms 合并 ---------- */
+      el.zoom.addEventListener("input", () => {
+        const pct = Number(el.zoom.value);
+        el.zoomVal.textContent = pct + "%";
+        pendingZoom = pct / 100;
+        if (zoomTimer) return;
+        zoomTimer = setTimeout(() => {
+          zoomTimer = 0;
+          const patch = pendingZoom;
+          pendingZoom = null;
+          if (patch != null) void submit({ zoom: patch });
+        }, 90);
+      });
+
+      /* ---------- 精确尺寸 ---------- */
+      document.getElementById("btnApplySize").addEventListener("click", () => {
+        const w = Number(el.wInput.value);
+        const h = Number(el.hInput.value);
+        if (!Number.isFinite(w) || !Number.isFinite(h) || w < 160 || h < 180) {
+          note("宽度至少 160、高度至少 180 才行");
+          return;
+        }
+        void submit({ width: w, height: h }, "已按这个尺寸重开窗口…");
+      });
+
+      /* ---------- 窗口操作 ---------- */
+      async function act(name, okText) {
+        if (!api) return;
+        try {
+          const r = await api.action(name);
+          note(r && r.ok ? okText || "" : (r && r.message) || "操作没成功");
+          await refresh();
+        } catch (e) {
+          note(String(e && e.message ? e.message : e));
+        }
+      }
+
+      document.getElementById("btnShow").addEventListener("click", () => act("show", "她出来了"));
+      document.getElementById("btnHide").addEventListener("click", () => act("hide", "她先躲起来了"));
+      document.getElementById("btnResetPos").addEventListener("click", () => act("reset-position", "回到右下角了"));
+
+      el.through.addEventListener("click", () => {
+        const on = !el.through.classList.contains("on");
+        act(on ? "click-through-on" : "click-through-off", on ? "已穿透，点她会穿过去" : "可以点她、拖她了");
+      });
+
+      document.getElementById("btnResetSize").addEventListener("click", () => {
+        el.scale.value = "100";
+        el.zoom.value = "100";
+        el.scaleVal.textContent = "100%";
+        el.zoomVal.textContent = "100%";
+        void submit({ scale: 1, zoom: 1 }, "已恢复默认大小");
+      });
+
+      /* ---------------- 读屏 ---------------- */
+
+      el.btnWatch.addEventListener("click", () => {
+        const on = !el.btnWatch.classList.contains("on");
+        void submit({ watchEnabled: on }, on ? "读屏开了，会按间隔截一张屏" : "读屏已关");
+      });
+
+      el.interval.addEventListener("input", () => {
+        el.intervalVal.textContent = el.interval.value + " 分钟";
+      });
+
+      el.interval.addEventListener("change", () => {
+        const min = Number(el.interval.value);
+        void submit({ watchIntervalSec: Math.max(30, Math.round(min * 60)) }, `每 ${min} 分钟看一次`);
+      });
+
+      for (const btn of document.querySelectorAll("[data-min]")) {
+        btn.addEventListener("click", () => {
+          const min = Number(btn.dataset.min);
+          el.interval.value = String(min);
+          el.intervalVal.textContent = min + " 分钟";
+          void submit({ watchIntervalSec: min * 60 }, `每 ${min} 分钟看一次`);
+        });
+      }
+
+      for (const [input, key] of [
+        [el.wShot, "watchWidth"],
+        [el.hShot, "watchHeight"],
+      ]) {
+        input.addEventListener("change", () => {
+          const v = Number(input.value);
+          if (!Number.isFinite(v)) return;
+          const patch = {};
+          patch[key] = Math.round(v);
+          void submit(patch, "截图尺寸已更新");
+        });
+      }
+
+      el.btnNotify.addEventListener("click", () => {
+        const on = !el.btnNotify.classList.contains("on");
+        void submit({ watchNotify: on }, on ? "抓完会在对话里提醒昔涟" : "抓完只在后台存着");
+      });
+
+      el.btnEvaluate.addEventListener("click", () => {
+        const on = !el.btnEvaluate.classList.contains("on");
+        void submit({ watchEvaluate: on }, on ? "抓完会让她看图给出评价" : "只截屏，不要求评价");
+      });
+
+      el.btnWatchOff.addEventListener("click", () => {
+        void submit({ watchEnabled: false }, "读屏已关，不会再截屏");
+      });
+
+      document.getElementById("btnShotNow").addEventListener("click", async () => {
+        if (!api) return;
+        note("正在抓…");
+        try {
+          const r = await api.action("watch-now");
+          if (r && r.ok) {
+            note("抓好了：" + (r.path || ""));
+            if (r.config) paint(r.config);
+          } else {
+            note((r && r.message) || "这次没抓成");
+          }
+        } catch (e) {
+          note(String(e && e.message ? e.message : e));
+        }
+      });
+
+      /* ---------------- 聊天窗口 ---------------- */
+
+      el.btnChat.addEventListener("click", () => {
+        const on = !el.btnChat.classList.contains("on");
+        void submit({ chatEnabled: on }, on ? "她的话会攒在聊天窗里" : "退回单条气泡");
+      });
+
+      el.chatHold.addEventListener("input", () => {
+        const sec = Number(el.chatHold.value);
+        el.chatHoldVal.textContent = sec >= 120 ? "长留" : sec + " 秒";
+      });
+
+      el.chatHold.addEventListener("change", () => {
+        void submit({ chatHoldSec: Number(el.chatHold.value) }, "聊天窗停留时间已改");
+      });
+
+      for (const btn of document.querySelectorAll("[data-hold]")) {
+        btn.addEventListener("click", () => {
+          const sec = Number(btn.dataset.hold);
+          el.chatHold.value = String(Math.min(120, sec));
+          el.chatHoldVal.textContent = sec >= 120 ? "长留" : sec + " 秒";
+          void submit({ chatHoldSec: sec }, "聊天窗停留时间已改");
+        });
+      }
+
+      el.btnChatClear.addEventListener("click", () => act("chat-clear", "聊天窗已清空"));
+      el.btnChatShow.addEventListener("click", () => act("chat-show", "聊天窗已叫出来"));
+
+      /* ---------------- 语音 ---------------- */
+
+      el.btnVoice.addEventListener("click", () => {
+        const on = !el.btnVoice.classList.contains("on");
+        void submit({ voiceEnabled: on }, on ? "语音开了，她说话会念出来" : "语音已关");
+      });
+
+      el.rate.addEventListener("input", () => {
+        el.rateVal.textContent = (Number(el.rate.value) / 100).toFixed(1) + "×";
+      });
+
+      el.rate.addEventListener("change", () => {
+        void submit({ voiceRate: Number(el.rate.value) / 100 }, "语速已改");
+      });
+
+      el.vol.addEventListener("input", () => {
+        el.volVal.textContent = el.vol.value + "%";
+      });
+
+      el.vol.addEventListener("change", () => {
+        void submit({ voiceVolume: Number(el.vol.value) / 100 }, "音量已改");
+      });
+
+      el.voiceSel.addEventListener("change", () => {
+        void submit({ voiceName: el.voiceSel.value }, el.voiceSel.value ? "音色已换" : "改回自动挑中文音色");
+      });
+
+      el.btnVoiceTest.addEventListener("click", () => act("voice-test", "试听发出，听见了吗？"));
+      el.btnVoiceOff.addEventListener("click", () => submit({ voiceEnabled: false }, "已静音"));
+
+      async function refresh() {
+        if (!api) return;
+        try {
+          paint(await api.getConfig());
+        } catch (e) {
+          note(String(e && e.message ? e.message : e));
+        }
+      }
+
+      if (api) {
+        api.onConfigChange(paint);
+        refresh();
+      } else {
+        note("设置通道没接上");
+      }
+    </script>
+  </body>
+</html>

@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';"
+    />
+    <title>昔涟 · 快捷设置</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+        user-select: none;
+      }
+
+      html,
+      body {
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+      }
+
+      .panel {
+        height: 100%;
+        margin: 6px;
+        padding: 13px 14px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        border-radius: 15px;
+        border: 1px solid rgba(242, 163, 199, 0.3);
+        background: radial-gradient(120% 100% at 15% 0%, #3a2542 0%, #241a2b 55%, #1a131f 100%);
+        box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+        color: #f6eef4;
+        font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+        font-size: 12px;
+        overflow-y: auto;
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .title {
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.3px;
+      }
+
+      .title small {
+        display: block;
+        margin-top: 2px;
+        font-size: 10px;
+        font-weight: 400;
+        color: rgba(246, 238, 244, 0.5);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .close {
+        flex: 0 0 auto;
+        width: 22px;
+        height: 22px;
+        display: grid;
+        place-items: center;
+        font-size: 13px;
+        line-height: 1;
+        color: rgba(246, 238, 244, 0.55);
+        background: transparent;
+        border: none;
+        border-radius: 7px;
+        cursor: pointer;
+      }
+
+      .close:hover {
+        color: #fff;
+        background: rgba(255, 255, 255, 0.08);
+      }
+
+      .block {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .row span:first-child {
+        font-size: 12px;
+      }
+
+      .val {
+        font-size: 12px;
+        font-weight: 600;
+        color: #f2a3c7;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .hint {
+        font-size: 10px;
+        color: rgba(246, 238, 244, 0.45);
+        line-height: 1.5;
+      }
+
+      input[type="range"] {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 100%;
+        height: 18px;
+        background: transparent;
+        cursor: pointer;
+      }
+
+      input[type="range"]::-webkit-slider-runnable-track {
+        height: 5px;
+        border-radius: 999px;
+        background: linear-gradient(90deg, rgba(242, 163, 199, 0.5), rgba(242, 163, 199, 0.15));
+      }
+
+      input[type="range"]::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        width: 14px;
+        height: 14px;
+        margin-top: -4.5px;
+        border-radius: 50%;
+        background: #fff2f8;
+        border: 2px solid #d4709c;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+      }
+
+      .quick {
+        display: flex;
+        gap: 5px;
+      }
+
+      button {
+        font-family: inherit;
+        color: #f6eef4;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(242, 163, 199, 0.22);
+        border-radius: 8px;
+        cursor: pointer;
+        transition: background 0.14s ease, border-color 0.14s ease;
+      }
+
+      button:hover {
+        background: rgba(242, 163, 199, 0.18);
+        border-color: rgba(242, 163, 199, 0.45);
+      }
+
+      .quick button {
+        flex: 1;
+        padding: 6px 2px;
+        font-size: 11px;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+
+      .grid button {
+        padding: 8px 4px;
+        font-size: 11.5px;
+      }
+
+      button.on {
+        background: rgba(242, 163, 199, 0.26);
+        border-color: #f2a3c7;
+        color: #ffeaf4;
+      }
+
+      button.wide {
+        width: 100%;
+        padding: 9px 4px;
+        font-size: 12px;
+        background: linear-gradient(135deg, rgba(242, 163, 199, 0.4), rgba(212, 112, 156, 0.32));
+        border-color: rgba(242, 163, 199, 0.55);
+        font-weight: 600;
+      }
+
+      .divider {
+        height: 1px;
+        margin: 1px 0;
+        background: linear-gradient(90deg, transparent, rgba(242, 163, 199, 0.25), transparent);
+      }
+
+      #status {
+        min-height: 14px;
+        font-size: 10.5px;
+        color: #f2a3c7;
+        letter-spacing: 0.2px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="panel">
+      <header>
+        <div class="title">
+          昔涟
+          <small id="sub">正在读取…</small>
+        </div>
+        <button class="close" id="btnClose" title="关闭">✕</button>
+      </header>
+
+      <div class="block">
+        <div class="row">
+          <span>大小</span>
+          <span class="val" id="scaleVal">100%</span>
+        </div>
+        <input id="scale" type="range" min="35" max="300" step="1" value="100" />
+        <div class="quick">
+          <button data-scale="0.6">小</button>
+          <button data-scale="1">标准</button>
+          <button data-scale="1.4">大</button>
+          <button data-scale="1.9">特大</button>
+        </div>
+      </div>
+
+      <div class="block">
+        <div class="row">
+          <span>模型缩放</span>
+          <span class="val" id="zoomVal">100%</span>
+        </div>
+        <input id="zoom" type="range" min="30" max="250" step="1" value="100" />
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="grid">
+        <button id="btnWatch">读屏：关</button>
+        <button id="btnVoice">语音：关</button>
+        <button id="btnChat">聊天窗：开</button>
+        <button id="btnThrough">鼠标穿透</button>
+        <button id="btnHide">藏起来</button>
+        <button id="btnShotNow">现在看一眼</button>
+      </div>
+
+      <div class="block">
+        <button class="wide" id="btnSettings">更多设置（含读屏）</button>
+      </div>
+
+      <div id="status"></div>
+    </div>
+
+    <script>
+      const api = window.petSettings;
+      const BASE_W = 460;
+
+      const el = {
+        sub: document.getElementById("sub"),
+        scale: document.getElementById("scale"),
+        scaleVal: document.getElementById("scaleVal"),
+        zoom: document.getElementById("zoom"),
+        zoomVal: document.getElementById("zoomVal"),
+        through: document.getElementById("btnThrough"),
+        watch: document.getElementById("btnWatch"),
+        voice: document.getElementById("btnVoice"),
+        chat: document.getElementById("btnChat"),
+        status: document.getElementById("status"),
+      };
+
+      let zoomTimer = 0;
+      let pendingZoom = null;
+
+      function note(text) {
+        el.status.textContent = text || "";
+      }
+
+      function paint(cfg) {
+        if (!cfg) return;
+        const scalePct = Math.round((Number(cfg.width) / BASE_W) * 100);
+        const zoomPct = Math.round(Number(cfg.zoom != null ? cfg.zoom : cfg.modelZoom || 1) * 100);
+
+        if (document.activeElement !== el.scale) el.scale.value = String(Math.min(300, Math.max(35, scalePct)));
+        if (document.activeElement !== el.zoom) el.zoom.value = String(Math.min(250, Math.max(30, zoomPct)));
+
+        el.scaleVal.textContent = scalePct + "%";
+        el.zoomVal.textContent = zoomPct + "%";
+        el.sub.textContent = `v${cfg.version || "?"}　${cfg.width}×${cfg.height}`;
+
+        el.through.classList.toggle("on", !!cfg.clickThrough);
+        el.through.textContent = cfg.clickThrough ? "穿透：开" : "鼠标穿透";
+
+        el.watch.classList.toggle("on", !!cfg.enabled);
+        el.watch.textContent = cfg.enabled ? "读屏：开" : "读屏：关";
+
+        el.voice.classList.toggle("on", !!cfg.voiceEnabled);
+        el.voice.textContent = cfg.voiceEnabled ? "语音：开" : "语音：关";
+
+        el.chat.classList.toggle("on", cfg.chatEnabled !== false);
+        el.chat.textContent = cfg.chatEnabled !== false ? "聊天窗：开" : "聊天窗：关";
+      }
+
+      async function submit(patch, label) {
+        if (!api) return;
+        try {
+          const r = await api.update(patch);
+          if (r && r.ok) {
+            paint(r.config);
+            if (label) note(label);
+          } else {
+            note((r && r.message) || "调整失败");
+          }
+        } catch (e) {
+          note(String(e && e.message ? e.message : e));
+        }
+      }
+
+      async function act(name, okText) {
+        if (!api) return;
+        try {
+          const r = await api.action(name);
+          note(r && r.ok ? okText || "" : (r && r.message) || "操作没成功");
+          await refresh();
+        } catch (e) {
+          note(String(e && e.message ? e.message : e));
+        }
+      }
+
+      el.scale.addEventListener("input", () => {
+        el.scaleVal.textContent = el.scale.value + "%";
+      });
+
+      el.scale.addEventListener("change", () => {
+        const pct = Number(el.scale.value);
+        void submit({ scale: pct / 100 }, `按 ${pct}% 重新站好…`);
+      });
+
+      for (const btn of document.querySelectorAll("[data-scale]")) {
+        btn.addEventListener("click", () => {
+          const s = Number(btn.dataset.scale);
+          const pct = Math.round(s * 100);
+          el.scale.value = String(pct);
+          el.scaleVal.textContent = pct + "%";
+          void submit({ scale: s }, `按 ${pct}% 重新站好…`);
+        });
+      }
+
+      el.zoom.addEventListener("input", () => {
+        const pct = Number(el.zoom.value);
+        el.zoomVal.textContent = pct + "%";
+        pendingZoom = pct / 100;
+        if (zoomTimer) return;
+        zoomTimer = setTimeout(() => {
+          zoomTimer = 0;
+          const patch = pendingZoom;
+          pendingZoom = null;
+          if (patch != null) void submit({ zoom: patch });
+        }, 90);
+      });
+
+      el.through.addEventListener("click", () => {
+        const on = !el.through.classList.contains("on");
+        act(on ? "click-through-on" : "click-through-off", on ? "已穿透" : "可以点她了");
+      });
+
+      el.watch.addEventListener("click", () => {
+        const on = !el.watch.classList.contains("on");
+        void submit({ watchEnabled: on }, on ? "读屏开了，会按间隔看一眼" : "读屏关了");
+      });
+
+      el.voice.addEventListener("click", () => {
+        const on = !el.voice.classList.contains("on");
+        void submit({ voiceEnabled: on }, on ? "语音开了" : "已静音");
+      });
+
+      el.chat.addEventListener("click", () => {
+        const on = !el.chat.classList.contains("on");
+        void submit({ chatEnabled: on }, on ? "她的话会攒在聊天窗里" : "退回单条气泡");
+      });
+
+      document.getElementById("btnShotNow").addEventListener("click", async () => {
+        if (!api) return;
+        note("看一眼…");
+        try {
+          const r = await api.action("watch-now");
+          note(r && r.ok ? "看过了，下一轮对话她会说出评价" : (r && r.message) || "这次没看成");
+          if (r && r.config) paint(r.config);
+        } catch (e) {
+          note(String(e && e.message ? e.message : e));
+        }
+      });
+
+      document.getElementById("btnHide").addEventListener("click", () => act("hide", "先躲起来了"));
+
+      document.getElementById("btnSettings").addEventListener("click", async () => {
+        await act("close-mini");
+        if (api) await api.action("open-settings");
+      });
+
+      document.getElementById("btnClose").addEventListener("click", () => act("close-mini"));
+
+      async function refresh() {
+        if (!api) return;
+        try {
+          paint(await api.getConfig());
+        } catch (e) {
+          note(String(e && e.message ? e.message : e));
+        }
+      }
+
+      // Esc 关掉
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") act("close-mini");
+      });
+
+      if (api) {
+        api.onConfigChange(paint);
+        refresh();
+      } else {
+        note("设置通道没接上");
+      }
+    </script>
+  </body>
+</html>
