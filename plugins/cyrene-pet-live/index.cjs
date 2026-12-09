@@ -1088,12 +1088,16 @@ async function ensurePanel() {
   }
   if (panelLoading) return panelLoading;
 
+  // created 提到外面：loadFile 失败时要在 catch 里销毁，
+  // 只把 panel 置空会把那个原生窗口和它的渲染进程留在宿主里
+  let created = null;
+
   panelLoading = (async () => {
     const { app, BrowserWindow } = electron();
     await app.whenReady();
     if (currentCtx && currentCtx.signal && currentCtx.signal.aborted) return null;
 
-    const created = new BrowserWindow({
+    created = new BrowserWindow({
       width: 560,
       height: 700,
       resizable: true,
@@ -1142,7 +1146,16 @@ async function ensurePanel() {
   })()
     .catch((e) => {
       log("设置面板起不来", e && e.message ? e.message : String(e));
-      panel = null;
+      // 先销毁再清引用：否则这个半成品窗口会一直留在宿主里，
+      // 下次重试会另建一个，unregister 也回收不到这一个
+      if (created && typeof created.isDestroyed === "function" && !created.isDestroyed()) {
+        try {
+          created.destroy();
+        } catch {
+          /* 已经没了就算了 */
+        }
+      }
+      if (panel === created) panel = null;
       return null;
     })
     .finally(() => {
@@ -1562,10 +1575,13 @@ async function grabScreen({ width = 1280, height = 720, screenIndex = 0, abort =
   }
 }
 
-async function captureSelf() {
+async function captureSelf(abort = null) {
   if (!isAlive()) return { ok: false, message: "窗口不在" };
+  const skip = () => typeof abort === "function" && abort();
   try {
     const image = await win.webContents.capturePage();
+    // capturePage 期间插件可能已被停用，落盘前再问一次
+    if (skip()) return { ok: false, message: "自拍已作废", aborted: true };
     const size = image.getSize();
     const bitmap = image.toBitmap(); // BGRA
     let opaque = 0;
@@ -1826,12 +1842,15 @@ async function ensureMiniPanel(at) {
   }
   if (miniLoading) return miniLoading;
 
+  // 同 ensurePanel：失败时要能销毁这个窗口，光清引用会漏掉原生窗口
+  let created = null;
+
   miniLoading = (async () => {
     const { app, BrowserWindow } = electron();
     await app.whenReady();
     if (currentCtx && currentCtx.signal && currentCtx.signal.aborted) return null;
 
-    const created = new BrowserWindow({
+    created = new BrowserWindow({
       width: MINI_W,
       height: MINI_H,
       frame: false,
@@ -1887,7 +1906,14 @@ async function ensureMiniPanel(at) {
   })()
     .catch((e) => {
       log("简版设置起不来", e && e.message ? e.message : String(e));
-      miniPanel = null;
+      if (created && typeof created.isDestroyed === "function" && !created.isDestroyed()) {
+        try {
+          created.destroy();
+        } catch {
+          /* 已经没了就算了 */
+        }
+      }
+      if (miniPanel === created) miniPanel = null;
       return null;
     })
     .finally(() => {
@@ -2019,10 +2045,14 @@ function buildTools() {
         required: [],
       },
       async execute(args) {
+        // 手动抓屏也要认停用：等 getSources() 的这段时间里插件可能已经被停掉，
+        // 不传 abort 的话截图回来照样落盘、清理、回报成功，
+        // 等于停用之后还在往磁盘里存屏幕内容。
         const shot = await grabScreen({
           width: Number(args && args.width) || 1280,
           height: Number(args && args.height) || 720,
           screenIndex: Number(args && args.screen) || 0,
+          abort: () => !pluginAlive,
         });
         if (!shot.ok) return `这次没截成：${shot.message || "原因不明"}`;
         // 手动抓屏也纳入留存上限，不然按几次就堆一堆
@@ -2048,7 +2078,7 @@ function buildTools() {
       inputSchema: { type: "object", properties: {}, required: [] },
       async execute() {
         if (!isAlive()) return "桌宠窗口现在没开。";
-        const shot = await captureSelf();
+        const shot = await captureSelf(() => !pluginAlive);
         if (!shot.ok) return `自拍失败：${shot.message || "原因不明"}`;
         pruneShots(SHOTS_KEEP, shot.path);
         const lines = [
