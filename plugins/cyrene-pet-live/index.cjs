@@ -272,8 +272,34 @@ const SHOTS_KEEP = 20;
  * 而且不能只认前缀：用户自己的 screen-design.png、self-portrait.png 同样长得像。
  * 这里锚定 stamp() 实际产出的格式 YYYYMMDD-HHmmss-SSS，只放行这个形状的文件名，
  * 认不出来的一律当别人的图，宁可留着自己看也不删。
+ *
+ * 末尾的可选序号来自 writeShotFile()：同一毫秒并发抓屏会撞名，那里会加 -1、-2 重试。
  */
-const SHOT_NAME_RE = /^(?:screen|self)-\d{8}-\d{6}-\d{3}\.png$/;
+const SHOT_NAME_RE = /^(?:screen|self)-\d{8}-\d{6}-\d{3}(?:-\d{1,3})?\.png$/;
+
+/**
+ * 落盘一张截图，保证文件名唯一。
+ *
+ * stamp() 只到毫秒，两次抓屏落在同一毫秒时路径会完全一样；
+ * 普通 writeFileSync 会静默覆盖前一张，两个调用都回报成功，
+ * 但先返回的那个路径已经指向后一次的画面，后续 Read 和按 shot 核销就都错位了。
+ * 这里用 wx 排他创建，撞上就加序号重试。
+ */
+function writeShotFile(prefix, png) {
+  const dir = shotsDir();
+  const base = `${prefix}-${stamp()}`;
+  for (let i = 0; i < 50; i++) {
+    const file = path.join(dir, i === 0 ? `${base}.png` : `${base}-${i}.png`);
+    try {
+      fs.writeFileSync(file, png, { flag: "wx" });
+      return file;
+    } catch (e) {
+      if (e && e.code === "EEXIST") continue;
+      throw e;
+    }
+  }
+  throw new Error("截图文件名连续冲突，这次没能落盘");
+}
 
 /**
  * 还在等评价的截图路径。
@@ -400,10 +426,13 @@ function showWindow() {
   try {
     win.showInactive();
     win.setAlwaysOnTop(true, "screen-saver");
-    return true;
   } catch {
     return false;
   }
+  // 设置页 / 右键快捷面板靠 config-changed 刷新「桌宠在不在桌面上」。
+  // 显隐不广播的话，它们会一直画着上一次的快照，直到别处无关的配置更新。
+  broadcastConfig();
+  return true;
 }
 
 function hideWindow() {
@@ -411,10 +440,12 @@ function hideWindow() {
   if (!isAlive()) return false;
   try {
     win.hide();
-    return true;
   } catch {
     return false;
   }
+  // 同上：隐藏也要让开着的设置页立刻知道 visible 已经变成 false
+  broadcastConfig();
+  return true;
 }
 
 async function ensureWindow({ show = true } = {}) {
@@ -1436,8 +1467,7 @@ async function grabScreen({ width = 1280, height = 720, screenIndex = 0, abort =
 
     const src = sources[Math.min(Math.max(0, Number(screenIndex) || 0), sources.length - 1)];
     const png = src.thumbnail.toPNG();
-    const file = path.join(shotsDir(), `screen-${stamp()}.png`);
-    fs.writeFileSync(file, png);
+    const file = writeShotFile("screen", png);
     return {
       ok: true,
       path: file,
@@ -1478,8 +1508,7 @@ async function captureSelf() {
     }
 
     const png = image.toPNG();
-    const file = path.join(shotsDir(), `self-${stamp()}.png`);
-    fs.writeFileSync(file, png);
+    const file = writeShotFile("self", png);
 
     let pageState = null;
     try {
@@ -2244,6 +2273,15 @@ function buildTools() {
  */
 const DISPOSE_KEY = "__cyrenePetLiveDispose";
 
+/**
+ * 这一份实例自己写进全局槽位的 disposer。
+ *
+ * 插件刷新时旧实例的 ctx.onDispose 可能晚于新实例的 register 触发：
+ * 那时全局槽位已经属于新实例，旧实例若无条件 delete，就把新实例的收摊钩子抹掉了，
+ * 下一次刷新再也收不到那个窗口。所以收摊时先比身份，只有槽位还属于自己才清。
+ */
+let myDisposer = null;
+
 async function register(ctx) {
   // 同进程里如果还有上一个实例，先让它干净地退出
   try {
@@ -2358,20 +2396,25 @@ async function register(ctx) {
   }
 
   // 让「下一个实例」能找到这一份的收摊方式（插件刷新时走的就是这条路）
-  globalThis[DISPOSE_KEY] = () => unregister();
+  const self = () => unregister();
+  myDisposer = self;
+  globalThis[DISPOSE_KEY] = self;
 }
 
 async function unregister() {
   // 先给进行中的抓屏打上作废标记，再清定时器
   pluginAlive = false;
   watchGeneration += 1;
-  if (globalThis[DISPOSE_KEY]) {
+  // 只清自己的那份：旧实例的 onDispose 可能晚于新实例 register，
+  // 无条件 delete 会把新实例刚挂上的收摊钩子一起抹掉。
+  if (myDisposer && globalThis[DISPOSE_KEY] === myDisposer) {
     try {
       delete globalThis[DISPOSE_KEY];
     } catch {
       globalThis[DISPOSE_KEY] = undefined;
     }
   }
+  myDisposer = null;
   if (bootTimer) {
     clearTimeout(bootTimer);
     bootTimer = 0;
