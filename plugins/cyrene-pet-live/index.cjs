@@ -381,7 +381,30 @@ const pendingSends = [];
 const PENDING_SENDS_MAX = 32;
 let pageReady = false;
 
+/**
+ * 待补发的配置快照，只留最新一份。
+ *
+ * 设置页拖滑块时每 90ms 就广播一次完整配置。以前它和 say / play 共用同一个队列
+ * 和同一个上限，连着调几十下缩放就能把已经向调用方回报成功的用户指令挤掉，
+ * 页面加载完之后只说得出配置、说不出话。配置是幂等快照，留最新一份就够，
+ * 单独放一边，不占指令的容量。
+ */
+let pendingConfig = null;
+
 function flushPendingSends() {
+  // 配置先到：渲染层拿到开关后才回放指令，那句打招呼才知道该进聊天窗还是气泡
+  if (pendingConfig) {
+    const item = pendingConfig;
+    pendingConfig = null;
+    if (isAlive() && item.win === win) {
+      try {
+        item.win.webContents.send(item.channel, item.payload);
+      } catch {
+        /* 刚好关掉了，这份就丢 */
+      }
+    }
+  }
+
   while (pendingSends.length) {
     const item = pendingSends.shift();
     // 窗口换了一茬，旧指令不要补到新页面上
@@ -398,6 +421,11 @@ function flushPendingSends() {
 function sendToPet(channel, payload) {
   if (!isAlive()) return false;
   if (!pageReady) {
+    // 配置走单独槽位，只保留最新；其余指令按上限排队
+    if (channel === ch("config")) {
+      pendingConfig = { channel, payload, win };
+      return true;
+    }
     if (pendingSends.length >= PENDING_SENDS_MAX) pendingSends.shift();
     pendingSends.push({ channel, payload, win });
     return true;
@@ -420,8 +448,35 @@ function sendToPet(channel, payload) {
  */
 let wantVisible = false;
 
+/**
+ * 显隐请求的代次。
+ *
+ * 一次 show 可能要等 ensureWindow() 把 loadFile() 走完才回来。等待期间用户点了 hide，
+ * hideWindow 已经把 wantVisible 改成 false 并回报成功，可那个 await 一恢复就无条件
+ * 再调 showWindow()，又把期望值翻回 true、把窗口显示出来——后到的隐藏请求被吃掉。
+ * 所以每个请求领一个号，恢复后先比号：号变了说明有更新的显隐请求，这次就别动手。
+ */
+let visibilitySeq = 0;
+
+/** 领一个显隐请求号，供 await 之后校验。 */
+function nextVisibilityTicket() {
+  visibilitySeq += 1;
+  return visibilitySeq;
+}
+
+/**
+ * 显式静音的代次。
+ *
+ * 试听在窗口没起来时会先 await 开窗再补 700ms，这段等待里用户点了「一键静音」，
+ * voice-stop 先发出去，可等待一结束那条 forceVoice 又发出去，声音照样响。
+ * 渲染层的代次只保护「已经收到」的消息，管不到还留在主进程手里的这一条。
+ * 所以静音时把号推一格，试听恢复后先比号，号变了就不发。
+ */
+let voiceStopSeq = 0;
+
 function showWindow() {
   wantVisible = true;
+  nextVisibilityTicket();
   if (!isAlive()) return false;
   try {
     win.showInactive();
@@ -437,6 +492,7 @@ function showWindow() {
 
 function hideWindow() {
   wantVisible = false;
+  nextVisibilityTicket();
   if (!isAlive()) return false;
   try {
     win.hide();
@@ -457,6 +513,10 @@ async function ensureWindow({ show = true } = {}) {
     return win;
   }
   if (opening) return opening;
+
+  // created 提到外面：loadFile 拒绝时要能在 catch 里把它销毁掉，
+  // 只把 win 置空会把那个原生窗口和它的渲染进程永远留在宿主里
+  let created = null;
 
   opening = (async () => {
     const { app, BrowserWindow, screen, shell } = electron();
@@ -486,7 +546,7 @@ async function ensureWindow({ show = true } = {}) {
       log("保存的窗口位置不在当前显示器内，已校正", `${wantX},${wantY}`, "→", `${x},${y}`);
     }
 
-    const created = new BrowserWindow({
+    created = new BrowserWindow({
       width,
       height,
       x,
@@ -558,6 +618,7 @@ async function ensureWindow({ show = true } = {}) {
         pageReady = false;
         // 这些指令属于刚关掉的那个页面，别在下一个窗口上补发
         pendingSends.length = 0;
+        pendingConfig = null;
       }
     });
 
@@ -598,7 +659,20 @@ async function ensureWindow({ show = true } = {}) {
   })()
     .catch((e) => {
       log("桌面窗口起不来", e && e.message ? e.message : String(e));
-      win = null;
+      // loadFile 之类的失败会让这个窗口停在半成品状态：只把 win 置空，
+      // 原生窗口和它的渲染进程就永远留在宿主里，unregister 也够不着。
+      // 先销毁再清引用。
+      if (created && typeof created.isDestroyed === "function" && !created.isDestroyed()) {
+        try {
+          created.destroy();
+        } catch {
+          /* 已经没了就算了 */
+        }
+      }
+      if (win === created) win = null;
+      pageReady = false;
+      pendingSends.length = 0;
+      pendingConfig = null;
       return null;
     })
     .finally(() => {
@@ -1186,8 +1260,11 @@ function installIpc(ctx) {
   addInvoke("action", async (_event, name) => {
     const action = String(name || "").toLowerCase();
     if (action === "show") {
+      // 先领号再等：万一加载期间用户点了 hide，恢复后不能把人又显出来
+      const ticket = nextVisibilityTicket();
       const w = await ensureWindow();
       if (!w) return { ok: false, message: "窗口没起得来" };
+      if (ticket !== visibilitySeq) return { ok: true, message: "期间已被隐藏，保持隐藏" };
       showWindow();
       return { ok: true };
     }
@@ -1249,10 +1326,13 @@ function installIpc(ctx) {
       return { ok: true };
     }
     if (action === "voice-test") {
+      // 领号再等：等待期间点了静音，恢复后就不能再补发这条试听
+      const ticket = voiceStopSeq;
       if (!isAlive()) {
         const w = await ensureWindow();
         if (w) await new Promise((r) => setTimeout(r, 700));
       }
+      if (ticket !== voiceStopSeq) return { ok: true, message: "期间已静音，试听取消" };
       if (!isAlive()) return { ok: false, message: "桌宠窗口没开" };
       say({ text: "人家在这儿呢，听得见吗？", ms: 3200, mode: "bubble", forceVoice: true });
       return { ok: true };
@@ -1400,6 +1480,8 @@ function say(payload) {
  * 所以单独发一条指令，只有用户真的要求静音时才发。
  */
 function stopVoiceNow() {
+  // 推一格：正在主进程里等开窗的试听恢复后会发现号变了，不再补发
+  voiceStopSeq += 1;
   sendToPet(ch("voice-stop"), {});
 }
 
@@ -2167,12 +2249,16 @@ function buildTools() {
         }
 
         if (a.test) {
+          // 同 IPC 分支：等待期间被静音，就不要补发这条强制试听
+          const ticket = voiceStopSeq;
           if (!isAlive()) {
             const w = await ensureWindow();
             if (w) await new Promise((r) => setTimeout(r, 700));
           }
-          if (!isAlive()) return "桌宠窗口没开，试听不了。";
-          say({ text: "人家在这儿呢，听得见吗？", ms: 3200, mode: "bubble", forceVoice: true });
+          if (ticket === voiceStopSeq) {
+            if (!isAlive()) return "桌宠窗口没开，试听不了。";
+            say({ text: "人家在这儿呢，听得见吗？", ms: 3200, mode: "bubble", forceVoice: true });
+          }
         }
 
         const v = voiceSummary();
@@ -2457,6 +2543,7 @@ async function unregister() {
   win = null;
   pageReady = false;
   pendingSends.length = 0;
+  pendingConfig = null;
   wantVisible = false;
   panel = null;
   panelLoading = null;
