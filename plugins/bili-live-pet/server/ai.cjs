@@ -149,30 +149,62 @@ function joinUrl(base, path) {
 
 /**
  * 读 WAV 头。不是 WAV 返回 null。
- * 只认标准 RIFF/WAVE，够用了。
+ *
+ * 不能假设 fmt 就在固定偏移：合法 RIFF 允许在 fmt 前面塞 JUNK、LIST、fact 等
+ * 附加块（很多录音软件和剪辑工具都会这么写）。按 22/24/34 硬读会把这些块的
+ * 内容当成声道数、采样率，bytesPerSec 跟着算错，sliceWav() 就会把音频裁成
+ * 零点零几秒。所以 fmt 和 data 一样，都得顺着块表找到再读。
  */
 function readWav(buf) {
-  if (buf.length < 44) return null;
+  if (!buf || buf.length < 12) return null;
   if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return null;
 
-  const ch = buf.readUInt16LE(22);
-  const sr = buf.readUInt32LE(24);
-  const bits = buf.readUInt16LE(34);
-  if (!ch || !sr || !bits) return null;
-
   let off = 12;
+  let fmt = null;
+  let data = null;
+
   while (off + 8 <= buf.length) {
     const id = buf.toString("ascii", off, off + 4);
     const size = buf.readUInt32LE(off + 4);
-    if (id === "data") {
-      const dataOff = off + 8;
-      const dataLen = Math.min(size, buf.length - dataOff);
-      const bytesPerSec = sr * ch * (bits / 8);
-      return { ch, sr, bits, dataOff, dataLen, bytesPerSec, seconds: dataLen / bytesPerSec };
+    const body = off + 8;
+    const avail = buf.length - body;
+
+    if (id === "fmt " && !fmt && size >= 16 && avail >= 16) {
+      fmt = {
+        ch: buf.readUInt16LE(body + 2),
+        sr: buf.readUInt32LE(body + 4),
+        bits: buf.readUInt16LE(body + 14),
+      };
+    } else if (id === "data" && !data) {
+      // 流式写出的 WAV 会把长度留成 0 或 0xFFFFFFFF，按实际余量算
+      const declared = size === 0 || size === 0xffffffff ? avail : size;
+      data = { dataOff: body, dataLen: Math.min(declared, Math.max(0, avail)) };
+      if (fmt) break;
     }
-    off += 8 + size + (size % 2);
+
+    // 块长度按奇偶补齐；长度字段坏掉时别让 off 原地打转或冲出界
+    const next = body + size + (size % 2);
+    if (next <= off) break;
+    off = next;
   }
-  return null;
+
+  if (!fmt || !data) return null;
+
+  const { ch, sr, bits } = fmt;
+  if (!ch || !sr || !bits) return null;
+
+  const bytesPerSec = sr * ch * (bits / 8);
+  if (!(bytesPerSec > 0)) return null;
+
+  return {
+    ch,
+    sr,
+    bits,
+    dataOff: data.dataOff,
+    dataLen: data.dataLen,
+    bytesPerSec,
+    seconds: data.dataLen / bytesPerSec,
+  };
 }
 
 /** 截前 n 秒并重写大小字段；原本就够短则原样返回 */
@@ -916,11 +948,20 @@ function createAiEngine(options = {}) {
    */
   let synthChain = Promise.resolve();
 
+  /**
+   * 合成链的代数。
+   *
+   * 排队中的请求在轮到它之前，可能已经被 stop()（关 TTS / 停用插件）作废。
+   * 只 abort 在途请求不够：链上前一条的 rejection 续体会照常启动下一条，
+   * 台词和凭据继续发往旧端点，返回的音频在新引擎里还成了 404。
+   * 所以入队时记下代数，轮到它时对不上就直接放弃。
+   */
+  let synthGeneration = 0;
+
   function synthesize(text) {
-    const run = synthChain.then(
-      () => doSynthesize(text),
-      () => doSynthesize(text),
-    );
+    const ticket = synthGeneration;
+    const slot = () => (ticket === synthGeneration ? doSynthesize(text) : null);
+    const run = synthChain.then(slot, slot);
     synthChain = run.then(
       () => {},
       () => {},
@@ -1241,6 +1282,9 @@ function createAiEngine(options = {}) {
       // 代数一变，已经被 pump 取走的任务就知道自己作废了；
       // 再把在途请求掐掉，别让旧响应回来继续广播或合成语音。
       generation += 1;
+      // 合成链上还没轮到的请求一起作废，别让它们继续往旧端点发
+      synthGeneration += 1;
+      synthChain = Promise.resolve();
       for (const controller of inflight) {
         try {
           controller.abort();
