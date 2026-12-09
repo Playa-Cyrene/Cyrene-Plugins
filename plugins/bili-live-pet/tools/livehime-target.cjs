@@ -103,8 +103,25 @@ function resolveTarget(opts = {}) {
     const byPath = candidates.find((c) => path.resolve(c.path).toLowerCase() === norm);
     if (byPath) return { ok: true, target: byPath, candidates };
 
-    // 只给了文件名：唯一命中才算数，重名就要求给全路径
-    const base = path.basename(want).toLowerCase();
+    // 带目录的路径没命中就是没命中，绝不能退回去按文件名匹配：
+    // 用户明明点名了账号 111 的某份集合，路径写错时若按 basename 落到账号 222
+    // 的同名文件上，挂件会被悄悄写进另一个账号。只有裸文件名才允许按名字找。
+    const bare = path.basename(want) === want;
+    if (!bare) {
+      return {
+        ok: false,
+        reason: "not-found",
+        candidates,
+        hint:
+          "指定的场景集合不存在：" +
+          want +
+          "\n（给了完整路径就按路径找，不会改用别处的同名文件）\n\n" +
+          describeCandidates(candidates),
+      };
+    }
+
+    // 裸文件名：唯一命中才算数，重名就要求给全路径
+    const base = want.toLowerCase();
     const byName = candidates.filter((c) => c.file.toLowerCase() === base);
     if (byName.length === 1) return { ok: true, target: byName[0], candidates };
     if (byName.length > 1) {

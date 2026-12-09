@@ -244,7 +244,13 @@ function nextVoice() {
       voiceEl.preload = "auto";
     }
 
+    // error 事件和 play() 的拒绝可能对同一段音频各通知一次。
+    // 一次性的 settled 保证每次播放只推进一次队列：第二下进来时
+    // 下一条已经接管了共享的 Audio 元素，再推就会把它顶掉。
+    let settled = false;
     const done = () => {
+      if (settled) return;
+      settled = true;
       voiceEl.onended = null;
       voiceEl.onerror = null;
       voicePlaying = false;
@@ -260,6 +266,16 @@ function nextVoice() {
       p.catch(() => done());
     }
   } catch {
+    // 同步抛错时 onended / onerror 可能已经挂上，清掉再推进，
+    // 免得这段残留的回调半路又推一次队列
+    try {
+      if (voiceEl) {
+        voiceEl.onended = null;
+        voiceEl.onerror = null;
+      }
+    } catch {
+      /* 忽略 */
+    }
     voicePlaying = false;
     nextVoice();
   }

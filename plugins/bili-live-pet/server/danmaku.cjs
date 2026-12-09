@@ -179,6 +179,17 @@ function startDanmakuBridge(opts = {}) {
     if (cmd === "SEND_GIFT") {
       const d = msg.data || {};
       try {
+        const num = Number(d.num) || 1;
+        // 先看币种再看金额。银瓜子礼物是免费的，它的 total_coin 记的是
+        // 银瓜子数量（可能上万），当成付费金额会让免费礼物被判成大额，
+        // 触发特殊道谢、绕过同一观众的礼物冷却，开了 AI 还会继续排队回话。
+        // 只有金瓜子才算钱，缺 total_coin 时退回「单价 × 数量」。
+        const coinType = String(d.coin_type || "").toLowerCase();
+        const price =
+          coinType === "gold"
+            ? Number(d.total_coin) || Number(d.price) * num || 0
+            : 0;
+
         opts.onGift &&
           opts.onGift({
             user: String(d.uname || "观众"),
@@ -186,8 +197,8 @@ function startDanmakuBridge(opts = {}) {
             // 两个同名观众会被当成同一个人，后一位就谢不到了。
             uid: Number(d.uid) || 0,
             giftName: String(d.giftName || "礼物"),
-            num: Number(d.num) || 1,
-            price: Number(d.total_coin) || Number(d.coin_type === "gold" ? d.price * (d.num || 1) : 0) || 0,
+            num,
+            price,
             at: Date.now(),
           });
       } catch (e) {
