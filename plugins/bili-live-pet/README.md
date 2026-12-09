@@ -40,12 +40,22 @@ node start.cjs --open
 node tools/install-to-livehime.cjs
 ```
 
-它会等你退出直播姬（托盘图标右键 → 退出），然后往当前场景里塞一个叫「昔涟挂件」的浏览器源，再重新打开直播姬。
+它只会写进一份确定的场景集合。机器上只有一个直播姬账号、只有一份集合时，脚本自己就选中了；有多个账号或多份集合时，它会停下来让你点名，不会按修改时间猜——猜错会把挂件写进另一个账号。先看看有哪些：
+
+```bash
+node tools/install-to-livehime.cjs --collections
+```
+
+挑好之后把完整路径带上：
+
+```bash
+node tools/install-to-livehime.cjs --scene-file "C:\Users\你\AppData\Local\bililive\User Data\12345\Scene Collection\support_group_collection.json"
+```
 
 只想先写配置、不碰进程：
 
 ```bash
-node tools/install-to-livehime.cjs --apply
+node tools/install-to-livehime.cjs --apply --scene-file "..."
 ```
 
 `--apply` 不需要知道直播姬装在哪。要重新拉起它、却装在候选目录之外时，用 `--exe` 指一下：
@@ -54,13 +64,13 @@ node tools/install-to-livehime.cjs --apply
 node tools/install-to-livehime.cjs --exe "D:\路径\livehime.exe"
 ```
 
-只想看看它读的是哪个配置、有哪些场景：
+只想看看这一份里有哪些场景：
 
 ```bash
 node tools/add_to_livehime.cjs --list
 ```
 
-> **直播姬有两套场景配置**：`User Data/<uid>/untitledv2.json` 是旧的，常规模式根本读它；真正生效的是 `User Data/<uid>/Scene Collection/support_group_collection.json`。脚本会自动找最新的那份。
+> **直播姬有两套场景配置**：`User Data/<uid>/untitledv2.json` 是旧的，常规模式根本不读它；真正生效的是 `User Data/<uid>/Scene Collection/*.json`。同一个 uid 下也可能有多份集合，所以这里按「候选唯一才自动选」处理，多候选一律要求 `--scene-file`。对话里让她装的时候，同样可以传 `sceneFile`。
 
 ### 3. 让她说话
 
@@ -478,8 +488,6 @@ curl http://127.0.0.1:8848/api/stats
 
 几个脚本，按需跑，都不需要开播。
 
-> 收录到仓库的是运行产物，测试脚本没有一起提交；下面这些命令在源码工作副本里跑，用来验证功能有没有被改坏。
-
 | 命令 | 跑什么 | 耗时 |
 |---|---|---|
 | `node tools/test-plugin.cjs` | 插件入口、工具注册、服务启停、SSE（62 项，自己起停） | 约 8 秒 |
@@ -622,6 +630,7 @@ bili-live-pet/
     test-ai.cjs          AI 台词 / TTS / 降级验证
     test-audio.cjs       静音压缩 / 时长估算验证
     add_to_livehime.cjs  往直播姬场景里加源
+    livehime-target.cjs  定位场景集合、多账号时要求点名
     install-to-livehime.cjs  一键装进直播姬
   启动挂件服务.bat        双击起服务
   一键装进直播姬.bat      双击装进直播姬

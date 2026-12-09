@@ -1048,24 +1048,34 @@ function buildTools() {
         properties: {
           url: { type: "string", description: "挂件地址，留空自动用当前服务的地址" },
           name: { type: "string", description: "源的名字，默认「昔涟挂件」" },
+          sceneFile: {
+            type: "string",
+            description:
+              "要写进哪一份场景集合的完整路径。机器上有多个直播姬账号 / 多份集合时必须给，否则会拒绝写入并列出候选。",
+          },
         },
       },
       async execute(args) {
         const url = String((args && args.url) || (live ? `${live.base}/` : `http://127.0.0.1:${cfg.port}/`));
         const name = String((args && args.name) || "昔涟挂件");
+        const sceneFile = String((args && args.sceneFile) || "").trim();
 
         if (!fs.existsSync(INSTALL_SCRIPT)) {
           return `装不进直播姬：找不到安装脚本 ${INSTALL_SCRIPT}`;
         }
 
+        const argv = [INSTALL_SCRIPT, "--url", url, "--name", name];
+        if (sceneFile) argv.push("--scene-file", sceneFile);
+
         const result = await new Promise((resolve) => {
           execFile(
             process.execPath,
-            [INSTALL_SCRIPT, "--url", url, "--name", name],
+            argv,
             { cwd: ROOT, timeout: 30000, windowsHide: true },
             (err, stdout, stderr) => {
               resolve({
                 ok: !err,
+                code: err && typeof err.code === "number" ? err.code : 0,
                 out: String(stdout || "").trim(),
                 err: String(stderr || "").trim() || (err ? err.message : ""),
               });
@@ -1074,6 +1084,14 @@ function buildTools() {
         });
 
         if (!result.ok) {
+          // 3 = 场景集合不唯一，脚本已经把候选列在 stderr 里了
+          if (result.code === 3) {
+            return [
+              "装进直播姬之前要先定一下写进哪个账号的场景。",
+              result.err || result.out || "没有输出",
+              "把 chosen 那份的完整路径传给 sceneFile 再调一次。",
+            ].join("\n");
+          }
           return [
             "装进直播姬失败。",
             result.err || result.out || "没有输出",

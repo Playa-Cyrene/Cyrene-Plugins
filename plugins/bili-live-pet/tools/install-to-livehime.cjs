@@ -13,12 +13,18 @@
  *   node install-to-livehime.cjs --url http://127.0.0.1:8848/
  *   node install-to-livehime.cjs --wait 180   # 最多等 180 秒
  *   node install-to-livehime.cjs --exe "D:\\路径\\livehime.exe"   # 装在别处时指定
+ *   node install-to-livehime.cjs --collections                    # 列出所有场景集合，不改
+ *   node install-to-livehime.cjs --scene-file "C:\\...\\xxx.json" # 指定写哪一份（多账号时必填）
+ *
+ * 多份场景集合时不会自动挑，必须用 --scene-file 点名——按修改时间猜会把挂件
+ * 写进另一个账号。界面安装与命令行共用同一个目标解析。
  */
 "use strict";
 
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn, execFileSync } = require("node:child_process");
+const { resolveTarget, describeCandidates } = require("./livehime-target.cjs");
 
 /* ---------------------------------------------------------- 参数 */
 
@@ -31,6 +37,8 @@ function parseArgs(argv) {
     else if (t === "--wait") out.wait = Number(argv[++i]) || 120;
     else if (t === "--name") out.name = argv[++i];
     else if (t === "--exe") out.exe = argv[++i];
+    else if (t === "--collections") out.collections = true;
+    else if (t === "--scene-file") out.sceneFile = argv[++i];
     else if (t === "--help" || t === "-h") out.help = true;
   }
   return out;
@@ -47,6 +55,9 @@ if (args.help) {
   node install-to-livehime.cjs --url <地址> 指定挂件地址（默认 http://127.0.0.1:8848/）
   node install-to-livehime.cjs --wait 180   退出等待上限（秒）
   node install-to-livehime.cjs --exe <路径> 指定 livehime.exe（装在候选目录之外时用）
+  node install-to-livehime.cjs --collections 列出机器上所有账号 / 所有场景集合
+  node install-to-livehime.cjs --scene-file <路径>
+                             指定写进哪一份场景集合（有多份时必须给）
 `);
   process.exit(0);
 }
@@ -82,30 +93,6 @@ function findLivehimeExe() {
   return null;
 }
 
-function findSceneFile() {
-  const base = path.join(process.env.LOCALAPPDATA || "", "bililive", "User Data");
-  if (!fs.existsSync(base)) return null;
-
-  // 直播姬「常规模式」真正读的是 Scene Collection 目录下最新的那份。
-  // 同级的 untitledv2.json 是旧格式，改它没有效果。
-  let best = null;
-  for (const uid of fs.readdirSync(base)) {
-    const scDir = path.join(base, uid, "Scene Collection");
-    if (!fs.existsSync(scDir)) continue;
-    for (const f of fs.readdirSync(scDir)) {
-      if (!f.toLowerCase().endsWith(".json")) continue;
-      const p = path.join(scDir, f);
-      try {
-        const st = fs.statSync(p);
-        if (!best || st.mtimeMs > best.mtime) best = { path: p, mtime: st.mtimeMs };
-      } catch {
-        /* 忽略 */
-      }
-    }
-  }
-  return best ? best.path : null;
-}
-
 function isLivehimeRunning() {
   try {
     const out = execFileSync("tasklist", ["/FI", "IMAGENAME eq livehime.exe", "/NH"], {
@@ -124,9 +111,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const addScript = path.join(__dirname, "add_to_livehime.cjs");
 
-function applyScene() {
-  // add_to_livehime.cjs 自己会挑最新的场景集合文件，这里不用传路径
-  const out = execFileSync(process.execPath, [addScript, "--url", URL, "--name", SOURCE_NAME], {
+function applyScene(sceneFile) {
+  // 目标文件在这里选好、显式传下去：add_to_livehime.cjs 不再自己猜
+  const argv = [addScript, "--url", URL, "--name", SOURCE_NAME];
+  if (sceneFile) argv.push("--scene-file", sceneFile);
+  const out = execFileSync(process.execPath, argv, {
     encoding: "utf8",
     windowsHide: true,
   });
@@ -136,12 +125,20 @@ function applyScene() {
 /* ---------------------------------------------------------- 主流程 */
 
 (async () => {
-  const scene = findSceneFile();
-
-  if (!scene) {
-    console.error("没找到直播姬的场景集合文件（%LOCALAPPDATA%\\bililive\\User Data\\<uid>\\）。先在直播姬里随便保存一次场景再试。");
-    process.exit(1);
+  // 只列不写
+  if (args.collections) {
+    console.log(describeCandidates(resolveTarget({}).candidates));
+    return;
   }
+
+  const picked = resolveTarget({ sceneFile: args.sceneFile });
+
+  if (!picked.ok) {
+    console.error(picked.hint);
+    process.exit(picked.reason === "none" ? 1 : 3);
+  }
+
+  const scene = picked.target.path;
 
   // --apply 只改配置、不碰进程：不需要直播姬装在哪，
   // 装在候选目录之外的用户也不该在这里被提前挡下来
@@ -150,7 +147,7 @@ function applyScene() {
     console.log("挂件地址    " + URL);
     console.log("");
 
-    applyScene();
+    applyScene(scene);
 
     console.log("");
     console.log("配置改好了。下次打开直播姬就能在「Scene 1」里看到「" + SOURCE_NAME + "」。");
@@ -204,7 +201,7 @@ function applyScene() {
   // 等一下，确保它真的把文件写完了
   await sleep(800);
 
-  applyScene();
+  applyScene(scene);
 
   console.log("");
   console.log("启动直播姬……");

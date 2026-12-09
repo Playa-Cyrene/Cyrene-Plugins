@@ -8,15 +8,20 @@
  * 这里改的是后者。
  *
  * 用法:
- *   node add_to_livehime.cjs                 # 用默认地址加到当前场景
+ *   node add_to_livehime.cjs                 # 只有一份场景集合时才自动选中
  *   node add_to_livehime.cjs --url http://127.0.0.1:8848/
- *   node add_to_livehime.cjs --list          # 只列出场景，不改
+ *   node add_to_livehime.cjs --list          # 只列出这一份里的场景，不改
+ *   node add_to_livehime.cjs --collections   # 列出所有账号 / 所有场景集合
+ *   node add_to_livehime.cjs --scene-file "C:\\...\\support_group_collection.json"
+ *
+ * 机器上有多份场景集合（多账号、或同账号多集合）时必须用 --scene-file 点名，
+ * 不能靠修改时间猜——猜错就会写进另一个账号，还回报成功。
  */
 "use strict";
 
 const fs = require("node:fs");
-const path = require("node:path");
 const crypto = require("node:crypto");
+const { resolveTarget, describeCandidates, listCandidates } = require("./livehime-target.cjs");
 
 /* ---------------------------------------------------------- 参数 */
 
@@ -27,7 +32,9 @@ function parseArgs(argv) {
     if (t === "--url") out.url = argv[++i];
     else if (t === "--name") out.name = argv[++i];
     else if (t === "--list") out.list = true;
+    else if (t === "--collections") out.collections = true;
     else if (t === "--scene") out.scene = argv[++i];
+    else if (t === "--scene-file") out.sceneFile = argv[++i];
   }
   return out;
 }
@@ -40,38 +47,28 @@ const CANVAS_H = 1080;
 
 /* ---------------------------------------------------------- 定位文件 */
 
-function findSceneCollection() {
-  const base = path.join(process.env.LOCALAPPDATA || "", "bililive", "User Data");
-  if (!fs.existsSync(base)) return null;
-
-  const candidates = [];
-  for (const uid of fs.readdirSync(base)) {
-    const scDir = path.join(base, uid, "Scene Collection");
-    if (!fs.existsSync(scDir)) continue;
-    for (const f of fs.readdirSync(scDir)) {
-      if (!f.toLowerCase().endsWith(".json")) continue;
-      const p = path.join(scDir, f);
-      try {
-        const st = fs.statSync(p);
-        candidates.push({ path: p, mtime: st.mtimeMs, size: st.size });
-      } catch {
-        /* 忽略 */
-      }
-    }
-  }
-
-  candidates.sort((a, b) => b.mtime - a.mtime);
-  return candidates[0] || null;
+// 只列不写：把所有账号、所有集合都摊开，方便挑
+if (args.collections) {
+  const all = listCandidates();
+  console.log(describeCandidates(all));
+  process.exit(0);
 }
 
-const found = findSceneCollection();
-if (!found) {
-  console.error("没找到直播姬的场景集合文件（%LOCALAPPDATA%\\bililive\\User Data\\<uid>\\Scene Collection\\）");
-  process.exit(1);
+const picked = resolveTarget({ sceneFile: args.sceneFile });
+if (!picked.ok) {
+  console.error(picked.hint);
+  process.exit(picked.reason === "none" ? 1 : 3);
 }
 
-const abs = found.path;
-console.log("场景集合: " + abs);
+const abs = picked.target.path;
+console.log("场景集合: " + abs + "（账号 " + picked.target.uid + "）");
+if (picked.candidates.length > 1) {
+  console.log(
+    "这份是你用 --scene-file 指定的；机器上另外还有 " +
+      (picked.candidates.length - 1) +
+      " 份集合没有动。",
+  );
+}
 
 const data = JSON.parse(fs.readFileSync(abs, "utf8"));
 
@@ -239,6 +236,9 @@ console.log(
       uuid: src.uuid,
       itemCount: scene.settings.items.length,
       totalSources: data.sources.length,
+      // 让调用方知道到底写进了哪份文件，多账号时这点很关键
+      collection: abs,
+      uid: picked.target.uid,
     },
     null,
     2,
