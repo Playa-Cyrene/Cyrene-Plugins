@@ -659,7 +659,43 @@
 /* ---------------- 基础 ---------------- */
 
 const $ = (id) => document.getElementById(id);
-const state = { snap: null, base: "" };
+const state = { snap: null, base: "", token: "" };
+
+/**
+ * 运行令牌。
+ *
+ * 服务每次启动都会换一个新的，所以不能写死在页面里。
+ * 页面自己从 /api/settings/token 取（同源、不带 Origin 之外的任何东西），
+ * 之后所有写接口都带上 X-Cyrene-Pet-Token，令牌不进 URL。
+ */
+const PET_TOKEN_HEADER = "X-Cyrene-Pet-Token";
+
+async function ensureToken(force) {
+  if (state.token && !force) return state.token;
+  const r = await fetch("/api/settings/token", { cache: "no-store", credentials: "same-origin" });
+  if (!r.ok) throw new Error(`取运行令牌失败 HTTP ${r.status}`);
+  const d = await r.json();
+  if (!d.ok || !d.token) throw new Error(d.message || "取不到运行令牌");
+  state.token = String(d.token);
+  return state.token;
+}
+
+/** 写接口统一走这里：自动带令牌；插件重启过就换新令牌重试一次 */
+async function apiFetch(url, options) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const token = await ensureToken(attempt > 0);
+    const r = await fetch(url, {
+      ...options,
+      headers: { ...((options && options.headers) || {}), [PET_TOKEN_HEADER]: token },
+    });
+    if (r.status === 403 && attempt === 0) {
+      state.token = "";
+      continue;
+    }
+    return r;
+  }
+  throw new Error("运行令牌已失效，请刷新设置页");
+}
 
 function logLine(text) {
   const box = $("logBox");
@@ -999,7 +1035,7 @@ async function save() {
   bar("正在保存…");
   try {
     const patch = collect();
-    const r = await fetch("/api/settings", {
+    const r = await apiFetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
@@ -1050,7 +1086,11 @@ $("btnOpenPreview").addEventListener("click", async () => {
 
 $("btnReloadPage").addEventListener("click", async () => {
   try {
-    const r = await fetch("/api/reload", { method: "POST" });
+    const r = await apiFetch("/api/reload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
     const d = await r.json();
     bar(`已通知 ${d.delivered || 0} 个画面重新加载`, "ok");
     logLine("画面重新加载，接收方 " + (d.delivered || 0));
@@ -1070,7 +1110,7 @@ $("btnTestVoice").addEventListener("click", async () => {
   st.textContent = "合成中…（用长参考音频要十几秒）";
   st.style.color = "var(--ink-3)";
   try {
-    const r = await fetch("/api/settings/test-voice", {
+    const r = await apiFetch("/api/settings/test-voice", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text }),

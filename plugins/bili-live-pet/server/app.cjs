@@ -13,12 +13,142 @@
 const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 
 const ROOT = path.resolve(__dirname, "..");
 const WEB_DIR = path.join(ROOT, "web");
 const ASSET_DIR = path.join(ROOT, "assets");
 // 日志写到系统临时目录：插件目录可能只读，不该往那儿写运行期文件
 const ACCESS_LOG = path.join(require("node:os").tmpdir(), "cyrene-live-pet-access.log");
+
+/**
+ * 允许的回环主机名，精确匹配。
+ * 不用前缀 / 后缀判断 —— `127.0.0.1.evil.com`、`evil-127.0.0.1` 这类花招都靠这个挡住。
+ */
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"]);
+
+/** 状态变更接口的运行令牌头。不进 URL、不写日志 */
+const TOKEN_HEADER = "x-cyrene-pet-token";
+
+/** 参考音频白名单与体积上限 */
+const AUDIO_EXTS = new Set([".wav", ".mp3", ".flac", ".ogg"]);
+const MAX_AUDIO_BYTES = 32 * 1024 * 1024;
+
+function normalizeHostName(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+}
+
+/**
+ * 解析 Host 头。只接受 `host` / `host:port` / `[v6]:port`。
+ * 解析不出来就返回 null，绝不拿原始字符串去猜。
+ */
+function parseHostHeader(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  if (text.startsWith("[")) {
+    const end = text.indexOf("]");
+    if (end < 0) return null;
+    const host = normalizeHostName(text.slice(0, end + 1));
+    const rest = text.slice(end + 1);
+    if (rest && !/^:\d{1,5}$/.test(rest)) return null;
+    return { host, port: rest ? Number(rest.slice(1)) : null };
+  }
+  const m = /^([^:]+)(?::(\d{1,5}))?$/.exec(text);
+  if (!m) return null;
+  return { host: normalizeHostName(m[1]), port: m[2] ? Number(m[2]) : null };
+}
+
+/** JSON 写接口的 Content-Type 校验：允许带 charset，其余一律不认 */
+function isJsonContentType(req) {
+  const raw = String(req.headers["content-type"] || "");
+  return raw.split(";")[0].trim().toLowerCase() === "application/json";
+}
+
+/** target 是否落在 root 里面（root 自身也算） */
+function isInside(root, target) {
+  const rel = path.relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * 授权目录也要挡一下：盘根 / 根目录等于全盘授权，直接忽略。
+ * 只保留真实存在的目录。
+ */
+function normalizeAudioRoots(list) {
+  const out = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    const raw = String(item || "").trim();
+    if (!raw) continue;
+    const abs = path.resolve(ROOT, raw);
+    if (abs === path.parse(abs).root) continue;
+    try {
+      if (!fs.statSync(abs).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    out.push(abs);
+  }
+  return out;
+}
+
+/**
+ * 参考音频校验。
+ *
+ * 用 realpath 而不是字面路径：指向外部的符号链接会在这里现出原形。
+ * 顺序是「穿越 → 真实路径 → 授权目录 → 扩展名 → 普通文件 → 体积」，
+ * 每一关失败都给得出具体原因，不让用户对着「保存失败」猜。
+ */
+function inspectVoiceAudioPath(rawPath, roots) {
+  const raw = String(rawPath == null ? "" : rawPath).trim();
+  if (!raw) return { ok: true, value: "" };
+  if (raw.includes("\0")) return { ok: false, message: "参考音频路径里有非法字符" };
+  if (/(^|[\\/])\.\.([\\/]|$)/.test(raw)) return { ok: false, message: "参考音频路径不能包含 .." };
+
+  const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(ROOT, raw);
+  let real;
+  try {
+    real = fs.realpathSync(abs);
+  } catch {
+    return { ok: false, message: "找不到这个参考音频文件" };
+  }
+
+  let allowed = false;
+  for (const root of roots) {
+    let realRoot;
+    try {
+      realRoot = fs.realpathSync(root);
+    } catch {
+      continue;
+    }
+    if (isInside(realRoot, real)) {
+      allowed = true;
+      break;
+    }
+  }
+  if (!allowed) {
+    return { ok: false, message: "参考音频只能放在插件 assets 目录或你指定的授权目录里" };
+  }
+
+  const ext = path.extname(real).toLowerCase();
+  if (!AUDIO_EXTS.has(ext)) {
+    return { ok: false, message: "参考音频只支持 wav / mp3 / flac / ogg" };
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(real);
+  } catch {
+    return { ok: false, message: "读不到这个参考音频文件" };
+  }
+  if (!stat.isFile()) return { ok: false, message: "参考音频必须是普通文件" };
+  if (stat.size > MAX_AUDIO_BYTES) {
+    return { ok: false, message: `参考音频不能超过 ${Math.round(MAX_AUDIO_BYTES / 1024 / 1024)} MB` };
+  }
+  return { ok: true, value: raw };
+}
 
 /**
  * 访问日志：排查「直播姬到底有没有来要过页面」时靠它。
@@ -176,10 +306,27 @@ function createHub() {
 
 function createServer(options = {}) {
   const config = {
-    port: Number(options.port) || 8848,
+    // 0 表示让系统分配（回归测试用），其余按老规矩兜到 8848
+    port: options.port === 0 ? 0 : Number(options.port) || 8848,
     host: "127.0.0.1",
   };
   const hub = createHub();
+
+  /**
+   * 每次运行现生成的令牌，只活在这个进程里。
+   * 重启后旧令牌自然失效，不落盘、不进日志。
+   */
+  const runToken = crypto.randomBytes(32).toString("base64url");
+  /** 参考音频的授权目录：插件 assets + 调用方显式补充的目录 */
+  const audioRoots = [ASSET_DIR, ...normalizeAudioRoots(options.audioRoots)];
+
+  function tokenMatches(given) {
+    if (typeof given !== "string" || !given) return false;
+    // 先各自摘要再比，长度不同也不会从耗时上漏信息
+    const a = crypto.createHash("sha256").update(given).digest();
+    const b = crypto.createHash("sha256").update(runToken).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
 
   /**
    * 设置界面的读写钩子。
@@ -263,8 +410,62 @@ function createServer(options = {}) {
   }
 
   const server = http.createServer(guard(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    /* ---------------- 统一安全守卫 ----------------
+     * 顺序有讲究：先验 Host，再用固定基址解析 URL。
+     * 拿请求自己的 Host 当 URL 基址，等于把解析权交给对方。
+     */
+
+    const hostInfo = parseHostHeader(req.headers.host);
+    if (!hostInfo) {
+      return json(res, 403, { ok: false, message: "Host 头缺失或不合法" });
+    }
+    if (!LOOPBACK_HOSTS.has(hostInfo.host)) {
+      return json(res, 403, { ok: false, message: "只接受本机回环地址访问" });
+    }
+
+    const rawUrl = String(req.url || "/");
+    // 绝对形式的请求行（GET http://evil/ HTTP/1.1）一律不认
+    if (!rawUrl.startsWith("/")) {
+      return json(res, 400, { ok: false, message: "请求路径不合法" });
+    }
+    const url = new URL(rawUrl, "http://127.0.0.1");
     const pathname = url.pathname;
+
+    /* Origin：带了就必须和「本请求的主机名 + 实际监听端口」严格一致 */
+    if (req.headers.origin !== undefined) {
+      const originText = String(req.headers.origin).trim();
+      let parsed = null;
+      try {
+        parsed = originText && originText !== "null" ? new URL(originText) : null;
+      } catch {
+        parsed = null;
+      }
+      const addr = server.address();
+      const actualPort = addr && typeof addr === "object" ? addr.port : config.port;
+      const originHost = parsed ? normalizeHostName(parsed.hostname) : "";
+      const originPort = parsed && parsed.port ? Number(parsed.port) : 80;
+      if (
+        !parsed ||
+        parsed.protocol !== "http:" ||
+        !LOOPBACK_HOSTS.has(originHost) ||
+        originHost !== hostInfo.host ||
+        originPort !== actualPort
+      ) {
+        return json(res, 403, { ok: false, message: "Origin 与服务来源不一致" });
+      }
+    }
+
+    /* 状态变更接口：JSON Content-Type + 运行令牌，两个都要 */
+    const isWrite = req.method !== "GET" && req.method !== "HEAD";
+    if (isWrite) {
+      if (!isJsonContentType(req)) {
+        return json(res, 415, { ok: false, message: "写接口只接受 application/json" });
+      }
+      if (!tokenMatches(req.headers[TOKEN_HEADER])) {
+        logAccess(`token 校验失败 ${req.method} ${pathname}`);
+        return json(res, 403, { ok: false, message: "缺少或错误的运行令牌" });
+      }
+    }
 
     const ua = String(req.headers["user-agent"] || "");
     logAccess(
@@ -471,6 +672,21 @@ function createServer(options = {}) {
       return serveFile(req, res, path.join(WEB_DIR, "settings.html"));
     }
 
+    /**
+     * 设置页取本次运行的令牌。
+     *
+     * 只给同源页面用：Host / Origin 已经在上面的守卫里过了，
+     * 这里再拦一道 Sec-Fetch-Site，挡住别的站点从浏览器里发起读取。
+     * 令牌不进 URL、不落盘，重启即换新。
+     */
+    if (pathname === "/api/settings/token" && req.method === "GET") {
+      const site = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+      if (site && site !== "same-origin" && site !== "none") {
+        return json(res, 403, { ok: false, message: "这个接口只给设置页自己用" });
+      }
+      return json(res, 200, { ok: true, token: runToken });
+    }
+
     if (pathname === "/api/settings" && req.method === "GET") {
       if (!settingsApi.getSnapshot) {
         return json(res, 501, { ok: false, message: "当前环境没有接入设置读写" });
@@ -491,6 +707,30 @@ function createServer(options = {}) {
       if (!body || typeof body !== "object") {
         return json(res, 400, { ok: false, message: "body 必须是 JSON 对象" });
       }
+
+      /* 参考音频：先取出已保存的授权目录，再加上这次补丁里带的，然后按真实路径校验 */
+      const ttsPatch = body.ai && body.ai.tts ? body.ai.tts : null;
+      if (ttsPatch && Object.prototype.hasOwnProperty.call(ttsPatch, "voiceAudioPath")) {
+        let roots = audioRoots.slice();
+        if (settingsApi.getSnapshot) {
+          try {
+            const snap = await settingsApi.getSnapshot();
+            const savedRoots =
+              snap && snap.config && snap.config.ai && snap.config.ai.tts
+                ? snap.config.ai.tts.voiceAudioRoots
+                : null;
+            roots = roots.concat(normalizeAudioRoots(savedRoots));
+          } catch {
+            /* 读不到已保存配置就只用默认授权目录 */
+          }
+        }
+        roots = roots.concat(normalizeAudioRoots(ttsPatch.voiceAudioRoots));
+        const audioCheck = inspectVoiceAudioPath(ttsPatch.voiceAudioPath, roots);
+        if (!audioCheck.ok) {
+          return json(res, 400, { ok: false, message: audioCheck.message });
+        }
+      }
+
       try {
         const out = await settingsApi.apply(body);
         return json(res, 200, { ok: true, ...(out || {}) });
@@ -566,6 +806,9 @@ function createServer(options = {}) {
         server.once("error", reject);
         server.listen(config.port, config.host, () => {
           server.removeListener("error", reject);
+          const addr = server.address();
+          // port 传 0 时由系统分配，这里把真实端口写回去，调用方拼 base 才拼得对
+          if (addr && typeof addr === "object") config.port = addr.port;
           resolve(config);
         });
       });

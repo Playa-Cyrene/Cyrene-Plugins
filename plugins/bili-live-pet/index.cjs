@@ -22,6 +22,7 @@ const { createServer } = require("./server/app.cjs");
 const { startDanmakuBridge } = require("./server/danmaku.cjs");
 const { createInteraction } = require("./server/interact.cjs");
 const { createAiEngine, DEFAULTS: AI_DEFAULTS } = require("./server/ai.cjs");
+const { deepMerge, buildNextConfig } = require("./server/config-guard.cjs");
 
 const PLUGIN_ID = "bili-live-pet";
 const PLUGIN_VERSION = "1.1.6";
@@ -155,27 +156,6 @@ function freshRecent(withinMs = RECENT_FRESH_MS) {
 
 /* ---------------------------------------------------------- 配置 */
 
-function deepMerge(base, patch) {
-  const out = { ...base };
-  for (const key of Object.keys(patch || {})) {
-    const v = patch[key];
-    if (
-      v &&
-      typeof v === "object" &&
-      !Array.isArray(v) &&
-      base[key] &&
-      typeof base[key] === "object" &&
-      !Array.isArray(base[key])
-    ) {
-      // 递归合，别让 ai.llm 这类三层结构被整段替换（会把已经存下的 key 冲掉）
-      out[key] = deepMerge(base[key], v);
-    } else if (v !== undefined) {
-      out[key] = v;
-    }
-  }
-  return out;
-}
-
 function readConfig(ctx) {
   let fromFile = null;
   try {
@@ -236,9 +216,12 @@ function readConfig(ctx) {
  * 宿主的 storage.set 是同步落盘，磁盘满、临时文件替换不了都会抛错。
  * 以前是先改 cfg 再吞掉异常，设置页照样提示「已保存」，可插件一重启
  * 又读回旧值。现在写盘失败就把错误抛出去，让设置接口和工具如实回报。
+ *
+ * 合并之后、落盘之前先验形状：`danmaku: null` 一旦写进存储，
+ * 下一次启用读 cfg.danmaku.enabled 就会直接抛错，等于把配置写坏了。
  */
 function persistConfig(patch) {
-  const next = deepMerge(cfg, patch || {});
+  const next = buildNextConfig(cfg, patch || {});
   if (currentCtx && currentCtx.storage && typeof currentCtx.storage.set === "function") {
     try {
       currentCtx.storage.set("config", next);
