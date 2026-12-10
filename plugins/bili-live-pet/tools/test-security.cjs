@@ -809,3 +809,170 @@ describe("插件模式真实持久化链路", () => {
     });
   });
 });
+
+/* ---------------------------------------------------------- 安装子进程环境 */
+
+describe("安装子进程的环境变量", () => {
+  // 走真实的 register() → buildTools() → installer.execute() 这条路径，
+  // 只把最终那次 execFile 换成记录器，用来看真实传出去的是什么。
+  const PLUGIN = require("../index.cjs");
+
+  async function runInstaller(args) {
+    const tools = [];
+    const ctx = {
+      storage: { get: () => undefined, set: () => {} },
+      registerTool(tool) {
+        tools.push(tool);
+      },
+      registerPromptProvider() {},
+      onDispose() {},
+      log() {},
+      signal: { aborted: false },
+    };
+    await PLUGIN.register(ctx);
+
+    const tool = tools.find((t) => t.id === "bili-live-pet_install");
+    assert.ok(tool, "应当注册了 installer 工具");
+
+    let captured = null;
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      captured = { file, argv, options };
+      // 模拟脚本成功退出
+      cb(null, "installed", "");
+    });
+
+    try {
+      const out = await tool.execute(args || {});
+      return { captured, out };
+    } finally {
+      PLUGIN.__test.setExecFile(null);
+      await PLUGIN.unregister();
+    }
+  }
+
+  test("子进程拿到 ELECTRON_RUN_AS_NODE=1", async () => {
+    const { captured } = await runInstaller({ url: "http://127.0.0.1:8848/", name: "测试源" });
+    assert.ok(captured, "execFile 应当被调用");
+    assert.equal(captured.options.env.ELECTRON_RUN_AS_NODE, "1");
+  });
+
+  test("其他环境变量被保留（PATH 等）", async () => {
+    const { captured } = await runInstaller({});
+    const env = captured.options.env;
+
+    assert.equal(env.ELECTRON_RUN_AS_NODE, "1");
+
+    // 拿几个一定存在的变量确认是 process.env 的浅拷贝而不是新建的空对象。
+    // Windows 上键名大小写不固定（可能是 Path 而不是 PATH），按不敏感匹配。
+    const pick = (obj, name) => {
+      const hit = Object.keys(obj).find((k) => k.toLowerCase() === name.toLowerCase());
+      return hit === undefined ? undefined : obj[hit];
+    };
+    let compared = 0;
+    for (const key of ["PATH", "SystemRoot", "TEMP"]) {
+      const want = pick(process.env, key);
+      if (want === undefined) continue;
+      assert.equal(pick(env, key), want, `${key} 应当原样透传`);
+      compared += 1;
+    }
+    assert.ok(compared >= 1, "至少应当能比对一个基础环境变量");
+    assert.ok(Object.keys(env).length > 3, "env 不应只剩一个键");
+    // 浅拷贝：键数量与 process.env 相当（可能多出 ELECTRON_RUN_AS_NODE 这一个）
+    const delta = Object.keys(env).length - Object.keys(process.env).length;
+    assert.ok(delta === 0 || delta === 1, `env 键数量应接近 process.env，实际差 ${delta}`);
+  });
+
+  test("不修改全局 process.env", async () => {
+    const before = process.env.ELECTRON_RUN_AS_NODE;
+    await runInstaller({});
+    assert.equal(process.env.ELECTRON_RUN_AS_NODE, before, "process.env 不能被改动");
+  });
+
+  test("execFile 的目标、参数、cwd、timeout、windowsHide 保持不变", async () => {
+    const { captured } = await runInstaller({
+      url: "http://127.0.0.1:9999/",
+      name: "自定义名字",
+      sceneFile: "D:\\场景\\collection.json",
+    });
+
+    const installScript = path.join(PLUGIN_ROOT, "tools", "add_to_livehime.cjs");
+    assert.equal(captured.file, process.execPath, "仍然用 process.execPath 启动");
+    assert.deepEqual(captured.argv, [
+      installScript,
+      "--url",
+      "http://127.0.0.1:9999/",
+      "--name",
+      "自定义名字",
+      "--scene-file",
+      "D:\\场景\\collection.json",
+    ]);
+    assert.equal(captured.options.cwd, PLUGIN_ROOT);
+    assert.equal(captured.options.timeout, 30000);
+    assert.equal(captured.options.windowsHide, true);
+  });
+
+  test("不传 sceneFile 时不追加该参数", async () => {
+    const { captured } = await runInstaller({ url: "http://127.0.0.1:8848/", name: "昔涟挂件" });
+    assert.ok(!captured.argv.includes("--scene-file"));
+  });
+
+  test("安装失败时仍按原样回报错误", async () => {
+    const tools = [];
+    const ctx = {
+      storage: { get: () => undefined, set: () => {} },
+      registerTool(tool) {
+        tools.push(tool);
+      },
+      registerPromptProvider() {},
+      onDispose() {},
+      log() {},
+      signal: { aborted: false },
+    };
+    await PLUGIN.register(ctx);
+    const tool = tools.find((t) => t.id === "bili-live-pet_install");
+
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      const err = new Error("boom");
+      err.code = 1;
+      cb(err, "", "写配置失败");
+    });
+    try {
+      const out = await tool.execute({});
+      assert.match(out, /装进直播姬失败/);
+      assert.match(out, /写配置失败/);
+    } finally {
+      PLUGIN.__test.setExecFile(null);
+      await PLUGIN.unregister();
+    }
+  });
+
+  test("场景集合不唯一（退出码 3）时提示要指定 sceneFile", async () => {
+    const tools = [];
+    const ctx = {
+      storage: { get: () => undefined, set: () => {} },
+      registerTool(tool) {
+        tools.push(tool);
+      },
+      registerPromptProvider() {},
+      onDispose() {},
+      log() {},
+      signal: { aborted: false },
+    };
+    await PLUGIN.register(ctx);
+    const tool = tools.find((t) => t.id === "bili-live-pet_install");
+
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      const err = new Error("ambiguous");
+      err.code = 3;
+      cb(err, "", "候选 A\n候选 B");
+    });
+    try {
+      const out = await tool.execute({});
+      assert.match(out, /先定一下写进哪个账号的场景/);
+      assert.match(out, /候选 A/);
+    } finally {
+      PLUGIN.__test.setExecFile(null);
+      await PLUGIN.unregister();
+    }
+  });
+});

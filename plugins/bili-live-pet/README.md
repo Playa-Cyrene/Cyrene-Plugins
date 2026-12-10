@@ -74,13 +74,30 @@ node tools/add_to_livehime.cjs --list
 
 ### 3. 让她说话
 
-```bash
+写接口要带运行令牌，先取一次（这是 `GET`，不需要令牌）：
+
+```powershell
+$token = (Invoke-RestMethod http://127.0.0.1:8848/api/settings/token).token
+Invoke-RestMethod -Method Post http://127.0.0.1:8848/api/say `
+  -ContentType "application/json" `
+  -Headers @{ "X-Cyrene-Pet-Token" = $token } `
+  -Body '{"text":"欢迎来到直播间","name":"昔涟"}'
+```
+
+用 `curl` 的话，先单独取令牌、把返回值里的 token 复制下来：
+
+```cmd
+curl -s http://127.0.0.1:8848/api/settings/token
+set PET_TOKEN=粘贴上面的 token
 curl -X POST http://127.0.0.1:8848/api/say ^
   -H "Content-Type: application/json" ^
+  -H "X-Cyrene-Pet-Token: %PET_TOKEN%" ^
   -d "{\"text\":\"欢迎来到直播间\",\"name\":\"昔涟\"}"
 ```
 
-头顶就会弹出来。动作、表情同理，见下面接口表。
+CMD 没有内置的 JSON 解析，所以要手动复制一次；PowerShell 能直接把 `.token` 取出来，推荐用上面那个。令牌每次重启都会换，服务重启过就重新取。
+
+头顶就会弹出来。动作、表情同理，见下面接口表——**所有 `POST` 都要这样带令牌**。
 
 ### 4. 设置界面
 
@@ -454,18 +471,30 @@ curl http://127.0.0.1:8848/api/stats
 
 令牌是服务每次启动时用 32 字节随机数现生成的，只存在内存里：不写配置文件、不进日志、也不出现在任何 URL 或查询参数里。服务重启（或插件停用再启用）后旧令牌立刻失效，重新取一次就行。
 
-外部脚本调写接口，先取令牌再带上：
+外部脚本调写接口，先取令牌再带上。令牌获取接口是 `GET`，本身不需要令牌；它拒绝带 `Sec-Fetch-Site: cross-site` 的请求，普通命令行工具不会发这个头，可以直接调。
 
-```bash
-# 1. 取本次运行的令牌
-curl -s http://127.0.0.1:8848/api/settings/token
+PowerShell：
 
-# 2. 带上它调用
-curl -X POST http://127.0.0.1:8848/api/say \
-  -H "Content-Type: application/json" \
-  -H "X-Cyrene-Pet-Token: <上一步返回的 token>" \
-  -d '{"text":"你好","name":"昔涟"}'
+```powershell
+$token = (Invoke-RestMethod http://127.0.0.1:8848/api/settings/token).token
+Invoke-RestMethod -Method Post http://127.0.0.1:8848/api/say `
+  -ContentType "application/json" `
+  -Headers @{ "X-Cyrene-Pet-Token" = $token } `
+  -Body '{"text":"你好","name":"昔涟"}'
 ```
+
+CMD：
+
+```cmd
+curl -s http://127.0.0.1:8848/api/settings/token
+set PET_TOKEN=粘贴上面的 token
+curl -X POST http://127.0.0.1:8848/api/say ^
+  -H "Content-Type: application/json" ^
+  -H "X-Cyrene-Pet-Token: %PET_TOKEN%" ^
+  -d "{\"text\":\"你好\",\"name\":\"昔涟\"}"
+```
+
+PowerShell 能直接解析 JSON，CMD 不行，所以在 CMD 里要手动把 token 复制进变量一次。不要把它写死在脚本里——服务重启后就变成无效值了。
 
 设置页自己走的就是这条路，不用手动管。
 
@@ -620,11 +649,15 @@ Uncaught ReferenceError: process is not defined (cubism4.min.js:1)
 
 调 `config.json` 的 `personRatio`（占画面高度比例），或者直接 POST `/api/config`：
 
-```bash
-curl -X POST http://127.0.0.1:8848/api/config ^
-  -H "Content-Type: application/json" ^
-  -d "{\"modelZoom\":1.2}"
+```powershell
+$token = (Invoke-RestMethod http://127.0.0.1:8848/api/settings/token).token
+Invoke-RestMethod -Method Post http://127.0.0.1:8848/api/config `
+  -ContentType "application/json" `
+  -Headers @{ "X-Cyrene-Pet-Token" = $token } `
+  -Body '{"modelZoom":1.2}'
 ```
+
+CMD 的写法见上面「鉴权」那一节，先 `curl -s .../api/settings/token` 拿到 token 再放进 `%PET_TOKEN%`。
 
 **直播姬里一片空白**
 
@@ -640,12 +673,14 @@ curl -X POST http://127.0.0.1:8848/api/config ^
 curl http://127.0.0.1:8848/api/ai/status
 ```
 
-`ttsReady` 是不是 true、`speakFailed` 有没有一直涨。手动合成一次：
+`ttsReady` 是不是 true、`speakFailed` 有没有一直涨。手动合成一次（写接口，要带令牌）：
 
-```bash
-curl -X POST http://127.0.0.1:8848/api/ai/say ^
-  -H "Content-Type: application/json" ^
-  -d "{\"text\":\"能听见人家说话吗\"}"
+```powershell
+$token = (Invoke-RestMethod http://127.0.0.1:8848/api/settings/token).token
+Invoke-RestMethod -Method Post http://127.0.0.1:8848/api/ai/say `
+  -ContentType "application/json" `
+  -Headers @{ "X-Cyrene-Pet-Token" = $token } `
+  -Body '{"text":"能听见人家说话吗"}'
 ```
 
 返回里 `voice.url` 有值就说明服务端合成成功，问题在播放端；`voice.error` 有内容就说明 TTS 那边没通。

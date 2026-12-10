@@ -24,6 +24,15 @@ const { createInteraction } = require("./server/interact.cjs");
 const { createAiEngine, DEFAULTS: AI_DEFAULTS } = require("./server/ai.cjs");
 const { deepMerge, buildNextConfig, assertConfigShape } = require("./server/config-guard.cjs");
 
+/**
+ * 启动安装子进程用的 execFile。
+ *
+ * 单独拎出来是为了让回归测试能替换掉它、拿到真实调用参数 ——
+ * 测试要走 buildTools() → installer.execute() 这条生产路径，
+ * 不能自己拼一个 options 对象来断言。
+ */
+let execFileImpl = execFile;
+
 const PLUGIN_ID = "bili-live-pet";
 const PLUGIN_VERSION = "1.1.6";
 const ROOT = __dirname;
@@ -1055,10 +1064,18 @@ function buildTools() {
         if (sceneFile) argv.push("--scene-file", sceneFile);
 
         const result = await new Promise((resolve) => {
-          execFile(
+          execFileImpl(
             process.execPath,
             argv,
-            { cwd: ROOT, timeout: 30000, windowsHide: true },
+            {
+              cwd: ROOT,
+              timeout: 30000,
+              windowsHide: true,
+              // 宿主是 Electron 时 process.execPath 指向桌面应用本体，
+              // 不带这个标记就会去「再启动一次昔涟」而不是跑这个脚本。
+              // 独立 Node 下这个环境变量没有副作用。
+              env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+            },
             (err, stdout, stderr) => {
               resolve({
                 ok: !err,
@@ -1248,6 +1265,10 @@ async function open() {
 const __test = {
   applySettingsFromPanel,
   getConfig: () => cfg,
+  /** 替换安装子进程用的 execFile；传 null 恢复真实实现 */
+  setExecFile(fn) {
+    execFileImpl = fn || execFile;
+  },
 };
 
 module.exports = { register, unregister, open, __test };
