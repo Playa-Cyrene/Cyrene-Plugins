@@ -126,6 +126,7 @@
       "timeoutMs": 60000,
       "extraBody": null,
       "voiceAudioPath": "assets/voice-ref/ref-5s.wav",
+      "voiceAudioRoots": [],
       "voiceRefMaxSec": 5,
       "stylePrompt": "清澈空灵的少女音，带轻微气音与尾音颤抖；底色温柔而坚定，表层明亮俏皮，底层有淡淡的哀伤。语速中偏快，句尾自然使用“呀、啦、呢、吗”，以“♪”表示轻快收束，以“……”表示思考与情绪沉淀。亲近时会有克制的撒娇感，自称以“我”为主，“人家”在亲昵时自然出现。避免结构化句式，避免总结式收尾。",
       "trimSilence": true,

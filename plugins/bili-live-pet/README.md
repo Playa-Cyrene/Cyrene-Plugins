@@ -226,7 +226,9 @@ node start.cjs --mock
     "format": "wav",                                 // MiMo 只出 wav
     "timeoutMs": 60000,
 
-    "voiceAudioPath": "C:\\Users\\你\\Downloads\\参考音色.wav",
+    // 只能引用插件 assets 目录或 voiceAudioRoots 里的文件，见下面「参考音色」
+    "voiceAudioPath": "assets/voice-ref/ref-5s.wav",
+    "voiceAudioRoots": [],                           // 额外授权目录；留空 = 只允许插件 assets
     "voiceRefMaxSec": 5,                             // 压到 5 秒，见下面的实测
     "stylePrompt": "清澈空灵的少女音，句尾自然用「呀、啦、呢、吗」，以「♪」表示轻快"
   },
@@ -325,7 +327,32 @@ Body: {
 
 `assets/voice-ref/ref-5s.wav` 里带了一段 5 秒参考音频，是从本机已有的语音缓存里截的。
 
-换音色只要把 `voiceAudioPath` 指向新的 WAV，插件会自动按 `voiceRefMaxSec` 截短。MP3 没法在纯 Node 里截（没有解码器），会按原样整段上传——文件大时每次合成都明显变慢，建议先转成 WAV。
+换音色就把 `voiceAudioPath` 指向自己的文件，插件会自动按 `voiceRefMaxSec` 截短。MP3 没法在纯 Node 里截（没有解码器），会按原样整段上传——文件大时每次合成都明显变慢，建议先转成 WAV。
+
+参考音频不是随便放哪都行，保存配置时会先过一遍校验：
+
+| 规则 | 具体要求 |
+|---|---|
+| 授权目录 | 插件自己的 `assets/` 目录，加上 `ai.tts.voiceAudioRoots` 里列的目录 |
+| 路径写法 | 相对路径按插件目录算；不能包含 `..` |
+| 真实路径 | 会解析符号链接和目录联接，指向授权目录外面的直接拒绝 |
+| 格式 | `.wav` `.mp3` `.flac` `.ogg` |
+| 类型与体积 | 必须是普通文件，不超过 32 MB |
+
+`voiceAudioRoots` 里写的目录必须真实存在，盘根（比如 `D:\`）会被忽略——那等于把整块盘都授权了。想把音色放在别处，就先把它加进这个列表：
+
+```json
+{
+  "ai": {
+    "tts": {
+      "voiceAudioPath": "D:\\音色库\\我的音色.wav",
+      "voiceAudioRoots": ["D:\\音色库"]
+    }
+  }
+}
+```
+
+`voiceAudioPath` 留空表示不做音色克隆，走普通合成。校验不通过时保存会返回 400 并说明是哪一条没过，已存下的配置不受影响。
 
 ### 4. 直播里要能听见
 
@@ -416,6 +443,32 @@ curl http://127.0.0.1:8848/api/stats
 
 服务只监听 `127.0.0.1`，外面连不进来。
 
+### 鉴权
+
+只读接口（`GET` / `HEAD`）照常能调。状态变更接口（`POST`）要同时满足四个条件：
+
+- `Host` 只能是 `127.0.0.1`、`localhost`、`::1`，精确匹配，`127.0.0.1.evil.com` 这种不算
+- 请求带了 `Origin` 时，必须和服务同源（同主机名、同端口）
+- `Content-Type` 必须是 `application/json`
+- 请求头带 `X-Cyrene-Pet-Token`
+
+令牌是服务每次启动时用 32 字节随机数现生成的，只存在内存里：不写配置文件、不进日志、也不出现在任何 URL 或查询参数里。服务重启（或插件停用再启用）后旧令牌立刻失效，重新取一次就行。
+
+外部脚本调写接口，先取令牌再带上：
+
+```bash
+# 1. 取本次运行的令牌
+curl -s http://127.0.0.1:8848/api/settings/token
+
+# 2. 带上它调用
+curl -X POST http://127.0.0.1:8848/api/say \
+  -H "Content-Type: application/json" \
+  -H "X-Cyrene-Pet-Token: <上一步返回的 token>" \
+  -d '{"text":"你好","name":"昔涟"}'
+```
+
+设置页自己走的就是这条路，不用手动管。
+
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | GET | `/api/health` | 看服务状态、连了几个页面、弹幕桥通没通 |
@@ -432,8 +485,11 @@ curl http://127.0.0.1:8848/api/stats
 | GET | `/tts/<id>.<ext>` | 取合成好的音频（内存缓存，只留最近几十条） |
 | GET | `/settings` | 设置界面，浏览器直接打开 |
 | GET | `/api/settings` | 读当前配置（key 已脱敏） |
+| GET | `/api/settings/token` | 取本次运行的令牌，设置页用这个 |
 | POST | `/api/settings` | 保存配置，key 留空表示不改 |
 | POST | `/api/settings/test-voice` | 设置页的试听：合成一句并返回音频地址 |
+
+表里的 `POST` 都要带 `X-Cyrene-Pet-Token` 和 `Content-Type: application/json`，缺一个就是 403 或 415。
 
 `/api/stats` 会给出这些计数，每一项都对应一类被跳过或被执行的情况：
 
@@ -491,6 +547,7 @@ curl http://127.0.0.1:8848/api/stats
 | 命令 | 跑什么 | 耗时 |
 |---|---|---|
 | `node tools/test-plugin.cjs` | 插件入口、工具注册、服务启停、SSE（62 项，自己起停） | 约 8 秒 |
+| `node tools/test-security.cjs` | 接口鉴权、运行令牌、参考音频路径、配置完整性（38 项，自己起停） | 约 1 秒 |
 | `node tools/selftest.cjs` | 静态资源、接口、SSE 推送（要服务已在跑） | 几秒 |
 | `node tools/test-interact.cjs` | 互动规则的 44 项单元测试（不用起服务） | 1 秒 |
 | `node tools/test-e2e.cjs` | 起服务 + 演练弹幕 + 收 SSE + 查统计（27 项，自己关服务） | 约 15 秒 |
