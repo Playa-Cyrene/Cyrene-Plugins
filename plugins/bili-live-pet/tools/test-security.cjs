@@ -17,7 +17,9 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { createServer } = require("../server/app.cjs");
-const { deepMerge, buildNextConfig } = require("../server/config-guard.cjs");
+const { deepMerge, buildNextConfig, assertConfigShape } = require("../server/config-guard.cjs");
+// start.cjs 只在直接运行时才起服务，被 require 时只暴露纯函数
+const { buildStandaloneConfig: startStandalone } = require("../start.cjs");
 
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const MAX_AUDIO_BYTES = 32 * 1024 * 1024;
@@ -261,6 +263,34 @@ describe("运行令牌", () => {
   test("正确的令牌通过", async () => {
     const token = await getToken(hostPort);
     const r = await writeRequest({ port: hostPort, path: "/api/say", body: { text: "你好" }, token });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true);
+  });
+
+  /* Origin 与令牌的组合：先验 Origin 再验令牌，令牌对也不能放宽来源 */
+  test("跨站 Origin + 正确令牌 → 403", async () => {
+    const token = await getToken(hostPort);
+    const r = await writeRequest({
+      port: hostPort,
+      path: "/api/say",
+      body: { text: "跨站" },
+      token,
+      headers: { Origin: "http://evil.com" },
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.ok, false);
+    assert.match(r.json.message, /Origin/);
+  });
+
+  test("同源 Origin + 正确令牌 → 200", async () => {
+    const token = await getToken(hostPort);
+    const r = await writeRequest({
+      port: hostPort,
+      path: "/api/say",
+      body: { text: "同源" },
+      token,
+      headers: { Origin: `http://127.0.0.1:${hostPort}` },
+    });
     assert.equal(r.status, 200);
     assert.equal(r.json.ok, true);
   });
@@ -600,5 +630,182 @@ describe("deepMerge 语义", () => {
     assert.equal(merged.ai.llm.model, "b");
     assert.equal(merged.ai.llm.key, "k", "没提交的字段不能被冲掉");
     assert.deepEqual(merged.list, [], "数组应当整段替换");
+  });
+});
+
+/* ---------------------------------------------------------- 独立模式配置构建 */
+
+describe("独立模式配置构建（start.cjs）", () => {
+  // start.cjs 里 applySettings 就是「cfg + clean → 这个函数 → writeFileSync」，
+  // 所以这里测的就是写盘前最后一步的输入与输出。
+  const current = {
+    port: 8848,
+    personRatio: 0.98,
+    modelZoom: 1,
+    bubbleMs: 6000,
+    danmaku: {
+      enabled: true,
+      roomId: 111,
+      keywords: [{ match: ["你好"], motion: "wink" }],
+      blockKeywords: ["广告"],
+    },
+    ai: {
+      enabled: true,
+      llm: { apiKey: "sk-keep-me", model: "mimo" },
+      tts: { enabled: true, voice: "v1" },
+      reply: { maxChars: 40 },
+    },
+  };
+  const snapshot = () => JSON.parse(JSON.stringify(current));
+
+  test("danmaku: null 被拒", () => {
+    const before = snapshot();
+    assert.throws(() => startStandalone(current, { danmaku: null }), /danmaku/);
+    assert.deepEqual(current, before, "校验失败不能改动当前配置");
+  });
+
+  test("danmaku: [] 被拒", () => {
+    assert.throws(() => startStandalone(current, { danmaku: [] }), /danmaku/);
+  });
+
+  test("ai: null 被拒", () => {
+    const before = snapshot();
+    assert.throws(() => startStandalone(current, { ai: null }), /ai/);
+    assert.deepEqual(current, before);
+  });
+
+  test("ai.tts: null 被拒", () => {
+    assert.throws(() => startStandalone(current, { ai: { tts: null } }), /ai\.tts/);
+  });
+
+  test("非对象补丁被拒", () => {
+    assert.throws(() => startStandalone(current, null), /对象/);
+    assert.throws(() => startStandalone(current, []), /对象/);
+    assert.throws(() => startStandalone(current, "x"), /对象/);
+  });
+
+  test("合法局部更新保留未修改的 AI 与弹幕配置", () => {
+    const next = startStandalone(current, { danmaku: { roomId: 4321 } });
+    assert.equal(next.danmaku.roomId, 4321);
+    assert.equal(next.danmaku.enabled, true, "没提交的弹幕开关要保留");
+    assert.deepEqual(next.danmaku.blockKeywords, ["广告"], "屏蔽词不能丢");
+    assert.equal(next.ai.llm.apiKey, "sk-keep-me", "API key 不能被冲掉");
+    assert.equal(next.ai.tts.voice, "v1");
+    assert.equal(next.ai.reply.maxChars, 40);
+  });
+
+  test("返回的对象本身通过形状校验（写盘对象即校验对象）", () => {
+    const next = startStandalone(current, { bubbleMs: 9000 });
+    assert.doesNotThrow(() => assertConfigShape(next));
+    assert.equal(next.bubbleMs, 9000);
+  });
+
+  test("写盘语句在构建之后（结构性约束）", () => {
+    // applySettings 在 main() 闭包里，没法直接调用；这里退一步锁住源码顺序：
+    // buildStandaloneConfig 必须先于 writeFileSync(CONFIG_PATH 出现。
+    const src = fs.readFileSync(path.join(PLUGIN_ROOT, "start.cjs"), "utf8");
+    const buildAt = src.indexOf("const next = buildStandaloneConfig(cfg, clean)");
+    const writeAt = src.indexOf('fs.writeFileSync(CONFIG_PATH, JSON.stringify(next');
+    assert.ok(buildAt > 0, "applySettings 必须调用 buildStandaloneConfig");
+    assert.ok(writeAt > buildAt, "写盘必须发生在构建与校验之后");
+  });
+});
+
+/* ---------------------------------------------------------- 插件模式真实持久化链路 */
+
+describe("插件模式真实持久化链路", () => {
+  // 这里不用测试自带 hub：直接把插件的 register() 跑起来，
+  // 让 applySettingsFromPanel → persistConfig → buildNextConfig → storage.set
+  // 这条生产链路真的走一遍。
+  const PLUGIN = require("../index.cjs");
+
+  function makeCtx(store) {
+    const writes = [];
+    const tools = [];
+    return {
+      writes,
+      tools,
+      storage: {
+        get(key) {
+          return store[key];
+        },
+        set(key, value) {
+          writes.push({ key, value: JSON.parse(JSON.stringify(value)) });
+          store[key] = JSON.parse(JSON.stringify(value));
+        },
+      },
+      registerTool(tool) {
+        tools.push(tool);
+      },
+      registerPromptProvider() {},
+      onDispose() {},
+      log() {},
+      signal: { aborted: false },
+    };
+  }
+
+  async function withRegistered(fn) {
+    const store = {
+      config: {
+        port: 18871,
+        autoStart: false,
+        danmaku: {
+          enabled: true,
+          roomId: 555,
+          keywords: [{ match: ["你好"], motion: "wink" }],
+        },
+        ai: {
+          enabled: true,
+          llm: { apiKey: "sk-plugin-keep", model: "mimo" },
+          tts: { enabled: true },
+          reply: { maxChars: 40 },
+        },
+      },
+    };
+    const ctx = makeCtx(store);
+    await PLUGIN.register(ctx);
+    try {
+      await fn({ ctx, store });
+    } finally {
+      await PLUGIN.unregister();
+    }
+  }
+
+  test("danmaku: null 在真实写入口被拒，storage.set 没有被调用", async () => {
+    await withRegistered(async ({ ctx, store }) => {
+      const before = JSON.parse(JSON.stringify(store.config));
+      const writesBefore = ctx.writes.length;
+
+      await assert.rejects(() => PLUGIN.__test.applySettingsFromPanel({ danmaku: null }), /danmaku/);
+
+      assert.equal(ctx.writes.length, writesBefore, "非法的补丁不能触发一次 storage.set");
+      assert.deepEqual(store.config, before, "存储里的配置必须原样不动");
+      assert.equal(PLUGIN.__test.getConfig().danmaku.roomId, 555, "内存里的配置也不能被改掉");
+    });
+  });
+
+  test("ai: null 同样在写入口被拒", async () => {
+    await withRegistered(async ({ ctx, store }) => {
+      const before = JSON.parse(JSON.stringify(store.config));
+      await assert.rejects(() => PLUGIN.__test.applySettingsFromPanel({ ai: null }), /ai/);
+      assert.deepEqual(store.config, before);
+    });
+  });
+
+  test("合法局部更新真的写进 storage，且不丢其它配置", async () => {
+    await withRegistered(async ({ ctx, store }) => {
+      const writesBefore = ctx.writes.length;
+
+      const out = await PLUGIN.__test.applySettingsFromPanel({ danmaku: { roomId: 7788 } });
+
+      assert.equal(ctx.writes.length, writesBefore + 1, "合法更新应当正好写一次");
+      const last = ctx.writes[ctx.writes.length - 1];
+      assert.equal(last.key, "config");
+      assert.equal(last.value.danmaku.roomId, 7788);
+      assert.equal(last.value.danmaku.enabled, true, "没提交的弹幕开关要保留");
+      assert.equal(last.value.ai.llm.apiKey, "sk-plugin-keep", "API key 不能被冲掉");
+      assert.equal(store.config.ai.llm.apiKey, "sk-plugin-keep");
+      assert.ok(out && typeof out.message === "string");
+    });
   });
 });

@@ -20,6 +20,7 @@ const { createServer } = require("./server/app.cjs");
 const { startDanmakuBridge } = require("./server/danmaku.cjs");
 const { createInteraction, normalize } = require("./server/interact.cjs");
 const { createAiEngine, DEFAULTS: AI_DEFAULTS } = require("./server/ai.cjs");
+const { buildNextConfig, assertConfigShape } = require("./server/config-guard.cjs");
 
 const ROOT = path.resolve(__dirname);
 const CONFIG_PATH = path.join(ROOT, "config.json");
@@ -51,6 +52,32 @@ function mergeDanmaku(raw) {
     enabled: d.enabled === true,
     roomId: Math.max(0, Math.round(Number(d.roomId) || 0)),
   };
+}
+
+/**
+ * 独立模式的配置更新：合并 → 形状校验 → 数值兜底 → 补全弹幕段。
+ *
+ * 形状校验必须发生在任何写盘动作之前。`{"ai": null}` / `{"danmaku": null}`
+ * 这类补丁一旦落进 config.json，下次启动时 readConfig 会用默认值把那一段
+ * 顶掉，用户的 key、模型、关键词就全没了。
+ *
+ * 校验规则和插件模式共用 server/config-guard.cjs，不另外维护一套。
+ */
+function buildStandaloneConfig(current, patch) {
+  // 不要写 `patch || {}`：那会把 null 洗成空对象，非法补丁就被悄悄放行了
+  const next = buildNextConfig(current, patch);
+
+  // 数值兜底
+  next.port = Math.round(Math.min(65535, Math.max(1024, Number(next.port) || 8848)));
+  next.bubbleMs = Math.round(Math.min(30000, Math.max(1000, Number(next.bubbleMs) || 6000)));
+  next.personRatio = Math.min(1.2, Math.max(0.3, Number(next.personRatio) || 0.98));
+  next.modelZoom = Math.min(2.5, Math.max(0.3, Number(next.modelZoom) || 1));
+
+  // 弹幕段兜底：缺的互动字段按默认值补齐，别把空值写进 config.json
+  next.danmaku = mergeDanmaku(next.danmaku);
+
+  // 归一化之后再验一次：写进磁盘的对象必须是校验通过的那个
+  return assertConfigShape(next);
 }
 
 function readConfig() {
@@ -208,21 +235,6 @@ async function main() {
 
   /** 运行时：AI / 互动 / 弹幕桥，保存设置后整体重建 */
   const rt = { ai: null, gate: null, inter: null, bridge: null };
-
-  /* ---------------- 深度合并（设置界面用） ---------------- */
-
-  function deepMerge(base, patch) {
-    const out = { ...base };
-    for (const key of Object.keys(patch || {})) {
-      const v = patch[key];
-      if (v && typeof v === "object" && !Array.isArray(v) && base[key] && typeof base[key] === "object") {
-        out[key] = deepMerge(base[key], v);
-      } else if (v !== undefined) {
-        out[key] = v;
-      }
-    }
-    return out;
-  }
 
   /* ---------------- 运行时构建 / 拆解 ---------------- */
 
@@ -402,15 +414,9 @@ async function main() {
     if (clean.ai && clean.ai.llm && !String(clean.ai.llm.apiKey || "").trim()) delete clean.ai.llm.apiKey;
     if (clean.ai && clean.ai.tts && !String(clean.ai.tts.apiKey || "").trim()) delete clean.ai.tts.apiKey;
 
-    const next = deepMerge(cfg, clean);
-
-    // 数值兜底
-    next.port = Math.round(Math.min(65535, Math.max(1024, Number(next.port) || 8848)));
-    next.bubbleMs = Math.round(Math.min(30000, Math.max(1000, Number(next.bubbleMs) || 6000)));
-    next.personRatio = Math.min(1.2, Math.max(0.3, Number(next.personRatio) || 0.98));
-    next.modelZoom = Math.min(2.5, Math.max(0.3, Number(next.modelZoom) || 1));
-    // 弹幕段兜底：缺的互动字段按默认值补齐，别把空值写进 config.json
-    next.danmaku = mergeDanmaku(next.danmaku);
+    // 形状校验、数值兜底、弹幕补全都在这里完成；非法补丁会直接抛错，
+    // 下面那行 writeFileSync 根本走不到，磁盘上的旧配置保持原样。
+    const next = buildStandaloneConfig(cfg, clean);
 
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2) + "\n", "utf8");
     cfg = next;
@@ -534,7 +540,12 @@ async function main() {
   });
 }
 
-main().catch((e) => {
-  console.error("启动失败：", e && e.message ? e.message : String(e));
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    console.error("启动失败：", e && e.message ? e.message : String(e));
+    process.exit(1);
+  });
+}
+
+// 单独跑脚本时才启动服务；被 require 进来时只暴露纯函数，方便回归测试
+module.exports = { buildStandaloneConfig, mergeDanmaku, readConfig };

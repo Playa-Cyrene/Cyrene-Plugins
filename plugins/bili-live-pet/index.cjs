@@ -22,7 +22,7 @@ const { createServer } = require("./server/app.cjs");
 const { startDanmakuBridge } = require("./server/danmaku.cjs");
 const { createInteraction } = require("./server/interact.cjs");
 const { createAiEngine, DEFAULTS: AI_DEFAULTS } = require("./server/ai.cjs");
-const { deepMerge, buildNextConfig } = require("./server/config-guard.cjs");
+const { deepMerge, buildNextConfig, assertConfigShape } = require("./server/config-guard.cjs");
 
 const PLUGIN_ID = "bili-live-pet";
 const PLUGIN_VERSION = "1.1.6";
@@ -328,7 +328,11 @@ async function applySettingsFromPanel(patch) {
   if (clean.ai && clean.ai.llm && !String(clean.ai.llm.apiKey || "").trim()) delete clean.ai.llm.apiKey;
   if (clean.ai && clean.ai.tts && !String(clean.ai.tts.apiKey || "").trim()) delete clean.ai.tts.apiKey;
 
-  const next = normalizeAi(sanitizeTopLevel(deepMerge(cfg, clean)));
+  const next = deepMerge(cfg, clean);
+  // 先验形状，再让 normalizeAi 补齐：`ai: null` 会被 normalizeAi 的
+  // `|| {}` 悄悄换成默认值，用户的 key 就这么没了，而且还会被写进存储。
+  assertConfigShape(next);
+  normalizeAi(sanitizeTopLevel(next));
   persistConfig(next);
 
   if (live) {
@@ -1234,4 +1238,16 @@ async function open() {
   return url;
 }
 
-module.exports = { register, unregister, open };
+/**
+ * 只给回归测试用的内部入口。
+ *
+ * 宿主只读 register / unregister / open。这里暴露真实的设置写入口及当前配置，
+ * 让测试能覆盖 `applySettingsFromPanel → persistConfig → buildNextConfig → storage.set`
+ * 这条完整链路，不必在测试里复制一遍合并与校验逻辑。
+ */
+const __test = {
+  applySettingsFromPanel,
+  getConfig: () => cfg,
+};
+
+module.exports = { register, unregister, open, __test };
