@@ -2151,6 +2151,16 @@ function createQoderShim(options) {
         }
       })();
       if (!haveModels) await refreshed;
+      // A cold-start request that waited on a failed discovery must not be
+      // answered with `200 {"data":[]}`: OpenAI-compatible clients cache that
+      // as a successful empty roster and stop retrying. `fetchCatalog` swallows
+      // upstream failures and leaves the catalog empty, so check the result
+      // rather than the error. Trae has the same guard via
+      // `hasServiceableDirectory`.
+      if (!haveModels && resolveModels().length === 0) {
+        writeError(res, 503, "model_directory_unavailable", "Qoder model directory is not available yet; retry shortly");
+        return;
+      }
     }
     if (req.method === "GET" && (url === "/healthz" || url === "/healthz/")) {
       sendJson(res, 200, { ok: true });
