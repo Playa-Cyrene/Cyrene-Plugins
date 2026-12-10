@@ -362,6 +362,7 @@ describe("参考音频校验", () => {
   let audioDir = null;
   let outsideFile = null;
   let symlinkCreated = false;
+  let junctionCreated = false;
   let audioApp = null;
   let audioPort = 0;
   let hub = null;
@@ -375,12 +376,26 @@ describe("参考音频校验", () => {
     fs.writeFileSync(path.join(audioDir, "big.wav"), Buffer.alloc(MAX_AUDIO_BYTES + 1, 0));
     outsideFile = path.join(base, "outside.wav");
     fs.writeFileSync(outsideFile, Buffer.alloc(256, 2));
+
+    // 授权目录外面的一个目录，用来测「经链接逃逸」
+    const outsideDir = path.join(base, "outside-dir");
+    fs.mkdirSync(outsideDir);
+    fs.writeFileSync(path.join(outsideDir, "outside2.wav"), Buffer.alloc(256, 3));
+
     try {
       fs.symlinkSync(outsideFile, path.join(audioDir, "link.wav"), "file");
       symlinkCreated = true;
     } catch {
-      // Windows 没开开发者模式时建不了符号链接，这一项就跳过
+      // Windows 没开开发者模式 / 没有符号链接权限时建不了，这一项就跳过
       symlinkCreated = false;
+    }
+
+    try {
+      // 目录联接（junction）：Windows 上通常不需要额外权限
+      fs.symlinkSync(outsideDir, path.join(audioDir, "junction-out"), "junction");
+      junctionCreated = true;
+    } catch {
+      junctionCreated = false;
     }
 
     hub = makeConfigHub();
@@ -444,11 +459,23 @@ describe("参考音频校验", () => {
 
   test("指向目录外的符号链接被拒", async (t) => {
     if (!symlinkCreated) {
-      t.skip("当前系统不允许创建符号链接");
+      t.skip("当前系统没有符号链接权限（EPERM），改用下面的目录联接用例覆盖同一条代码路径");
       return;
     }
     const r = await saveVoice(path.join(audioDir, "link.wav"));
     assert.equal(r.status, 400);
+  });
+
+  test("授权目录内指向外部的目录联接（junction）被拒", async (t) => {
+    if (!junctionCreated) {
+      t.skip("当前系统不允许创建目录联接");
+      return;
+    }
+    // junction-out -> ../outside-dir，文件本身在授权目录外，
+    // 只有解析真实路径才能识破，用来验证 realpath 那一关
+    const r = await saveVoice(path.join(audioDir, "junction-out", "outside2.wav"));
+    assert.equal(r.status, 400);
+    assert.match(r.json.message, /授权目录|assets/);
   });
 
   test("不存在的文件被拒", async () => {
