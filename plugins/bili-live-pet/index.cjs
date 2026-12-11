@@ -33,6 +33,15 @@ const { deepMerge, buildNextConfig, assertConfigShape } = require("./server/conf
  */
 let execFileImpl = execFile;
 
+/**
+ * 服务和弹幕桥的构造函数。
+ *
+ * 默认就是生产实现；回归测试替换掉它们，才能在真实生命周期里
+ * 用可控 Promise 制造「await 期间插件被停用」这种竞态。
+ */
+let createServerImpl = createServer;
+let startDanmakuBridgeImpl = startDanmakuBridge;
+
 const PLUGIN_ID = "bili-live-pet";
 const PLUGIN_VERSION = "1.1.6";
 const ROOT = __dirname;
@@ -119,6 +128,18 @@ let aiEngine = null;
 let starting = null;
 /** 每次 stopLive() 自增；用来让尚未完成的启动作废 */
 let startEpoch = 0;
+
+/**
+ * 插件会话：register 时新建一个，unregister / 宿主 abort 之后立刻失效。
+ *
+ * restart 这类要跨 await 的操作在开始时抓住自己的会话，续体恢复后再问一次
+ * 「我还是当前这个会话吗」。只靠 startEpoch 不够 —— 停用之后重新启用会换一个
+ * 新会话，旧续体不该拿新会话的启动权。
+ */
+let activeSession = null;
+let sessionSeq = 0;
+/** 当前 starting 属于哪个会话 */
+let startingSession = null;
 
 /** 最近发生的事，给对话层看；只在内存里滚 */
 const recent = [];
@@ -436,7 +457,7 @@ function wireDanmaku(app) {
     return null;
   }
 
-  return startDanmakuBridge({
+  return startDanmakuBridgeImpl({
     roomId,
     log: (...a) => log("[弹幕]", ...a),
     onStatus: (s) => {
@@ -480,16 +501,49 @@ function wireDanmaku(app) {
   });
 }
 
+/**
+ * 这个会话现在还算数吗？
+ *
+ * 三个条件缺一不可：没被 dispose、仍是当前会话、宿主没有 abort。
+ * 异步续体每次恢复都要问一遍，别把「停用之后又启用」当成同一场。
+ */
+function isSessionActive(session) {
+  if (!session || session.disposed === true) return false;
+  if (session !== activeSession) return false;
+  const signal = session.ctx && session.ctx.signal;
+  if (signal && signal.aborted) return false;
+  return true;
+}
+
 /** 起服务；重复调用直接返回已有的那份 */
-async function startLive() {
+async function startLive(session = activeSession) {
+  // 会话已经失效（插件被停用 / abort / 已换新会话）：一次都不该起
+  if (!isSessionActive(session)) return null;
+
   if (live) return live;
-  if (starting) return starting;
+  if (starting) {
+    if (startingSession === session) return starting;
+
+    // 上一次启动属于别的会话：等它自己收尾，别把它的结果当成这次的
+    try {
+      await starting;
+    } catch {
+      /* 旧会话的失败与这次无关 */
+    }
+    if (!isSessionActive(session)) return null;
+    if (live) return live;
+    if (starting) return null;
+  }
 
   // stopLive() 会改这个值；启动途中发现它变了，就把刚起来的服务原地收掉
   const epoch = startEpoch;
+  let myLive = null;
 
   const task = (async () => {
-    const app = createServer({
+    // 从拿到 starting 到真正开始之间也可能被停用，这里再确认一次
+    if (!isSessionActive(session)) return null;
+
+    const app = createServerImpl({
       port: cfg.port,
       personRatio: cfg.personRatio,
       modelZoom: cfg.modelZoom,
@@ -503,8 +557,8 @@ async function startLive() {
 
     const port = await listenWithFallback(app, cfg.port);
 
-    if (epoch !== startEpoch) {
-      // 启动还没完成就被停用了：别把一个没人管的监听留在后台
+    // 会话失效或 stopLive 已经推进过 epoch：别把监听留在后台，也别接运行时
+    if (epoch !== startEpoch || !isSessionActive(session)) {
       try {
         await app.close();
       } catch {
@@ -519,7 +573,8 @@ async function startLive() {
     inter = wireInteraction(app);
     bridge = wireDanmaku(app);
 
-    live = { app, port, base };
+    myLive = { app, port, base };
+    live = myLive;
     startedAt = Date.now();
 
     cfg = { ...cfg, port };
@@ -528,14 +583,19 @@ async function startLive() {
   })()
     .catch((e) => {
       log("挂件服务起不来", e && e.message ? e.message : String(e));
-      live = null;
+      // 只有这次启动确实接管过 live 才清；别把新会话刚起的服务抹掉
+      if (live && live === myLive) live = null;
       throw e;
     })
     .finally(() => {
-      if (starting === task) starting = null;
+      if (starting === task) {
+        starting = null;
+        startingSession = null;
+      }
     });
 
   starting = task;
+  startingSession = session;
   return task;
 }
 
@@ -682,7 +742,7 @@ function requireLiveText() {
   ].join("\n");
 }
 
-function buildTools() {
+function buildTools(session) {
   return [
     {
       id: `${PLUGIN_ID}_start`,
@@ -699,6 +759,9 @@ function buildTools() {
         },
       },
       async execute(args) {
+        // 停用之后旧工具闭包可能还会被调用：别让它去动新会话的服务
+        if (!isSessionActive(session)) return "插件当前没有启用，这次操作没有执行。";
+
         const action = String((args && args.action) || "start").toLowerCase();
 
         if (action === "stop") {
@@ -706,10 +769,20 @@ function buildTools() {
           return "直播挂件已停止。直播姬里那个浏览器源会变成空白，重新 start 就能恢复。";
         }
 
-        if (action === "restart") await stopLive();
+        if (action === "restart") {
+          await stopLive();
+          // await 期间插件可能已经被停用 / abort：续体不许再把服务拉起来
+          if (!isSessionActive(session)) {
+            return "启动被停用操作取消了，服务没有留在运行状态。";
+          }
+        }
 
         try {
-          const service = await startLive();
+          const service = await startLive(session);
+          // 启动期间会话失效：startLive 会自己收掉半成品，这里也别报成功
+          if (!isSessionActive(session)) {
+            return "启动被停用操作取消了，服务没有留在运行状态。";
+          }
           if (!service) return "启动被停用操作取消了，服务没有留在运行状态。";
           return [
             `直播挂件已启动：${service.base}/`,
@@ -1013,7 +1086,7 @@ function buildTools() {
       async execute(args) {
         const a = args || {};
         try {
-          await startLive();
+          await startLive(session);
         } catch {
           /* 起不来也把地址给出去，用户自己看一眼报错 */
         }
@@ -1161,11 +1234,16 @@ function describeRecent(item) {
 /* ---------------------------------------------------------- 生命周期 */
 
 async function register(ctx) {
+  // 重新启用时旧会话立刻作废：旧续体不会再碰这次的服务
+  if (activeSession) activeSession.disposed = true;
+  const session = { id: ++sessionSeq, ctx: ctx || null, disposed: false };
+  activeSession = session;
+
   currentCtx = ctx;
   cfg = readConfig(ctx);
   log("启用", `v${PLUGIN_VERSION}`, `port=${cfg.port}`, `danmaku=${cfg.danmaku.enabled ? "on" : "off"}`);
 
-  for (const tool of buildTools()) {
+  for (const tool of buildTools(session)) {
     try {
       ctx.registerTool(tool);
     } catch (e) {
@@ -1216,8 +1294,8 @@ async function register(ctx) {
   // 自动起服务：放到下一个事件循环，别卡住插件启用
   if (cfg.autoStart) {
     const timer = setTimeout(() => {
-      if (ctx.signal && ctx.signal.aborted) return;
-      void startLive().catch(() => {
+      if (!isSessionActive(session)) return;
+      void startLive(session).catch(() => {
         /* 起不来就算了，用户还能手动 start */
       });
     }, 400);
@@ -1231,14 +1309,30 @@ async function register(ctx) {
 
   try {
     ctx.onDispose(() => {
-      void unregister();
+      void unregister(session);
     });
   } catch {
     /* 忽略 */
   }
 }
 
-async function unregister() {
+/**
+ * 停用插件。
+ *
+ * session 是 register 时交给宿主 onDispose 的那个会话；不带参数时表示
+ * 「不管是谁，停掉当前这份」。旧会话迟到的 dispose 只作废它自己，
+ * 不能把后来新启用的插件一并停掉。
+ */
+async function unregister(session) {
+  if (session && session !== activeSession) {
+    session.disposed = true;
+    return;
+  }
+
+  const current = activeSession;
+  if (current) current.disposed = true;
+  activeSession = null;
+
   currentCtx = null;
   await stopLive();
   recent.length = 0;
@@ -1278,6 +1372,23 @@ const __test = {
   setExecFile(fn) {
     execFileImpl = fn || execFile;
   },
+  /**
+   * 生命周期竞态测试入口。
+   *
+   * 把服务 / 弹幕桥换成可控替身，配合 Deferred 就能让 await 停在
+   * 「restart 已经 stop、还没 start」的那一刻，再从外部触发 unregister / abort。
+   */
+  setServerFactory(fn) {
+    createServerImpl = fn || createServer;
+  },
+  setDanmakuFactory(fn) {
+    startDanmakuBridgeImpl = fn || startDanmakuBridge;
+  },
+  startLive,
+  stopLive,
+  isSessionActive,
+  getSession: () => activeSession,
+  getRuntime: () => ({ live, bridge, inter, starting, startingSession }),
 };
 
 module.exports = { register, unregister, open, __test };

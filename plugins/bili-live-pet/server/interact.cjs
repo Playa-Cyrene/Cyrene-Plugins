@@ -178,6 +178,12 @@ function createInteraction(options = {}) {
   const bubbleMs = Math.max(1000, Number(options.bubbleMs) || 6000);
   const emit = typeof options.emit === "function" ? options.emit : () => {};
   const log = typeof options.log === "function" ? options.log : () => {};
+  /** 可控时钟：回归测试推进它，不必真的等几十分钟 */
+  const nowFn = typeof options.now === "function" ? options.now : Date.now;
+  /** GC 间隔；0 = 不自动跑（测试会手动 collectGarbage） */
+  const gcIntervalMs = Number.isFinite(Number(options.gcIntervalMs))
+    ? Math.max(0, Number(options.gcIntervalMs))
+    : 60000;
 
   /* --- 运行时状态：全部只在内存里，不写盘 --- */
   const state = {
@@ -200,21 +206,42 @@ function createInteraction(options = {}) {
       guards: 0,
       superChats: 0,
       likes: 0,
-      startedAt: Date.now(),
+      startedAt: nowFn(),
     },
   };
 
-  /** 定期剪掉过期的冷却记录，防止开播一整晚 Map 越堆越大 */
-  let gcTimer = setInterval(() => {
-    const now = Date.now();
-    const keep = 10 * 60 * 1000;
-    for (const map of [state.userSayAt, state.textAt, state.giftAt]) {
+  /**
+   * 剪掉已经超出各自有效窗口的记录。
+   *
+   * 三个 Map 的窗口不是同一个数：
+   *   userSayAt -> danmaku.userCooldownSec
+   *   textAt    -> danmaku.dedupeWindowSec
+   *   giftAt    -> danmaku.gift.userCooldownSec
+   * 窗口在每次 GC 时现取，配置临时延长也不会把还该生效的记录提前删掉；
+   * 配置缩短后，下一次 GC 就会把已经没用的记录清掉。
+   */
+  function collectGarbage() {
+    const now = nowFn();
+    const targets = [
+      [state.userSayAt, cfg.userCooldownSec],
+      [state.textAt, cfg.dedupeWindowSec],
+      [state.giftAt, cfg.gift.userCooldownSec],
+    ];
+
+    for (const [map, sec] of targets) {
+      const keep = Math.max(0, Number(sec) || 0) * 1000;
       for (const [k, ts] of map) {
         if (now - ts > keep) map.delete(k);
       }
     }
-  }, 60000);
-  if (gcTimer.unref) gcTimer.unref();
+  }
+
+  /** 定期清理，防止开播一整晚 Map 越堆越大 */
+  let gcTimer = null;
+  if (gcIntervalMs > 0) {
+    gcTimer = setInterval(collectGarbage, gcIntervalMs);
+    if (gcTimer.unref) gcTimer.unref();
+  }
 
   function say(text, name, ms, kind) {
     const clean = clampText(text, cfg.maxLength);
@@ -224,7 +251,7 @@ function createInteraction(options = {}) {
       text: clean,
       name: cfg.showName ? String(name || "") : "",
       ms: Math.max(1200, Number(ms) || bubbleMs),
-      at: Date.now(),
+      at: nowFn(),
       kind: String(kind || ""),
     };
     emit(payload);
@@ -234,13 +261,13 @@ function createInteraction(options = {}) {
   function play(name) {
     const m = String(name || "").trim();
     if (!m) return;
-    emit({ type: "play", name: m, at: Date.now() });
+    emit({ type: "play", name: m, at: nowFn() });
   }
 
   function express(name) {
     const e = String(name || "").trim();
     if (!e) return;
-    emit({ type: "expression", name: e, at: Date.now() });
+    emit({ type: "expression", name: e, at: nowFn() });
   }
 
   /**
@@ -269,7 +296,7 @@ function createInteraction(options = {}) {
     if (!text) return { ok: false, reason: "empty" };
 
     state.stats.danmaku += 1;
-    const now = Date.now();
+    const now = nowFn();
     const uid = String((e && e.uid) || (e && e.user) || "unknown");
 
     // 屏蔽词
@@ -344,7 +371,7 @@ function createInteraction(options = {}) {
   function handleGift(e) {
     state.stats.gifts += 1;
     const g = cfg.gift;
-    const now = Date.now();
+    const now = nowFn();
     const uid = String((e && e.uid) || (e && e.user) || "unknown");
     const num = Math.max(1, Number((e && e.num) || 1));
     const price = Number((e && e.price) || 0);
@@ -413,7 +440,7 @@ function createInteraction(options = {}) {
     state.stats.enters += 1;
     if (!cfg.welcome.enabled) return { ok: false, reason: "disabled" };
 
-    const now = Date.now();
+    const now = nowFn();
     if (now - state.lastWelcomeAt < (Number(cfg.welcome.minGapMs) || 20000)) {
       return { ok: false, reason: "gap" };
     }
@@ -472,11 +499,24 @@ function createInteraction(options = {}) {
     handleGuard,
     handleLike,
     stats() {
-      return { ...state.stats, uptimeSec: Math.round((Date.now() - state.stats.startedAt) / 1000) };
+      return { ...state.stats, uptimeSec: Math.round((nowFn() - state.stats.startedAt) / 1000) };
     },
     stop() {
       if (gcTimer) clearInterval(gcTimer);
       gcTimer = null;
+    },
+    /**
+     * 只给回归测试：可控时钟推进后手动跑一次 GC，并查看各 Map 的规模。
+     * 生产路径用的是同一个 collectGarbage，定时器每 60 秒调它一次。
+     */
+    __test: {
+      collectGarbage,
+      mapSizes: () => ({
+        userSayAt: state.userSayAt.size,
+        textAt: state.textAt.size,
+        giftAt: state.giftAt.size,
+      }),
+      hasTimer: () => gcTimer !== null,
     },
   };
 }
