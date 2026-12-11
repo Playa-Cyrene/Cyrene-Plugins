@@ -1,12 +1,14 @@
 "use strict";
 
 /**
- * 批 A.4 的回归测试。
+ * 批 A.4 / A4.1 的回归测试。
  *
  * 1. restart 的异步续体：在 await stopLive() 期间插件被 unregister / abort 之后，
  *    续体不许再把服务、HTTP 监听或弹幕运行时拉起来。
- * 2. 互动引擎的 GC：每个 Map 按自己实际生效的冷却 / 去重窗口保留记录，
- *    配置动态变化时也不会提前删掉还该生效的记录。
+ * 2. 跨会话服务所有权：live / starting 都带会话身份，旧会话的服务不会被新会话
+ *    当成自己的，迟到 dispose 也关不掉新服务。
+ * 3. open() 的会话归属：地址只从本次启动的服务派生，不回读模块级 live / cfg。
+ * 4. 互动引擎的 GC：每个 Map 按自己实际生效的冷却 / 去重窗口保留记录。
  *
  * 只用 Node 内置模块。跑法：node --test tools/test-batch-a4.cjs
  */
@@ -29,17 +31,48 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+/** 让出一轮事件循环，等别人的续体推进 */
+function tick() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function waitUntil(predicate, label = "条件") {
+  for (let i = 0; i < 200; i += 1) {
+    if (predicate()) return;
+    await tick();
+  }
+  throw new Error(`等待${label}超时`);
+}
+
 /* ---------------------------------------------------------- A4-1 */
 
-/** 一台可以卡住 close() 的假服务；listen 立即成功，不占端口 */
+/**
+ * 一台可以卡住 listen / close 的假服务。
+ *
+ * listen 立即成功、不占端口；把 Deferred push 进 listenGates 就能把某一次启动
+ * 停在 await 里，closeGate 同理用来卡住停服务。
+ */
+const activeFakes = [];
+
 function makeFakeServerFactory() {
   const log = {
     apps: [],
     closeCount: 0,
-    /** 让 close() 停在这里，测试借此制造「restart 正卡在 await stopLive」 */
+    listenCount: 0,
+    /** close() 停在这里 */
     closeGate: null,
     /** close() 刚被调用时通知测试 */
     onCloseStart: null,
+    /** 按顺序消费：第 N 次 listen 等第 N 个 gate */
+    listenGates: [],
+    /** listen() 刚被调用时通知测试 */
+    onListenStart: null,
+    /** 把还挂着的 gate 全放行，避免 cleanup 自己卡死 */
+    releaseAll() {
+      for (const gate of log.listenGates) gate.resolve();
+      log.listenGates.length = 0;
+      if (log.closeGate) log.closeGate.resolve();
+    },
   };
 
   const factory = (options) => {
@@ -47,10 +80,17 @@ function makeFakeServerFactory() {
       config: { port: options.port },
       state: {},
       hub: { size: 0, broadcast() {} },
-      async listen() {},
+      closed: false,
+      async listen() {
+        log.listenCount += 1;
+        if (log.onListenStart) log.onListenStart(app, log.listenCount);
+        const gate = log.listenGates.shift();
+        if (gate) await gate.promise;
+      },
       async close() {
         log.closeCount += 1;
-        if (log.onCloseStart) log.onCloseStart();
+        app.closed = true;
+        if (log.onCloseStart) log.onCloseStart(app);
         if (log.closeGate) await log.closeGate.promise;
       },
     };
@@ -58,6 +98,7 @@ function makeFakeServerFactory() {
     return app;
   };
 
+  activeFakes.push(log);
   return { log, factory };
 }
 
@@ -117,9 +158,15 @@ function startTool(ctx) {
 }
 
 async function cleanupPlugin() {
+  // 先把测试留下的 gate 放行，否则 cleanup 会陪它一起卡住
+  for (const log of activeFakes.splice(0)) log.releaseAll();
+
+  // 两次：第一次可能还在等退场任务收尾，第二次兜底把残留清干净
+  await PLUGIN.unregister();
+  await PLUGIN.unregister();
+
   PLUGIN.__test.setServerFactory(null);
   PLUGIN.__test.setDanmakuFactory(null);
-  await PLUGIN.unregister();
 }
 
 describe("批 A.4 · restart 的异步续体（index.cjs）", () => {
@@ -307,9 +354,293 @@ describe("批 A.4 · restart 的异步续体（index.cjs）", () => {
   });
 });
 
-/* ---------------------------------------------------------- A4-2 */
+/* ---------------------------------------------------------- A4.1 所有权 */
 
-/** 可控时钟；gcIntervalMs=0，测试手动触发 GC */
+describe("批 A4.1 · 跨会话服务所有权（index.cjs）", () => {
+  afterEach(async () => {
+    await cleanupPlugin();
+  });
+
+  test("同一会话多次 start：复用自己那份 live", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const { ctx } = makePluginCtx({ port: 19301 });
+    await PLUGIN.register(ctx);
+    const tool = startTool(ctx);
+
+    const first = await tool.execute({ action: "start" });
+    const second = await tool.execute({ action: "start" });
+
+    assert.match(first, /直播挂件已启动/);
+    assert.match(second, /直播挂件已启动/);
+    assert.equal(log.apps.length, 1, "同一会话不该多建服务");
+    assert.equal(log.closeCount, 0, "也不该关掉自己那份");
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19301);
+
+    await cleanupPlugin();
+  });
+
+  test("旧会话已有 live，直接 register 新会话：新会话不得复用旧服务", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const first = makePluginCtx({ port: 19302 });
+    await PLUGIN.register(first.ctx);
+    await startTool(first.ctx).execute({ action: "start" });
+    assert.equal(log.apps.length, 1);
+
+    // 关键：不调 unregister，直接换会话
+    const second = makePluginCtx({ port: 19303 });
+    await PLUGIN.register(second.ctx);
+
+    const text = await startTool(second.ctx).execute({ action: "start" });
+    assert.match(text, /直播挂件已启动/);
+    assert.equal(log.apps.length, 2, "新会话应当有自己的服务");
+
+    const runtime = PLUGIN.__test.getRuntime();
+    assert.equal(runtime.live.port, 19303, "live 必须指向新会话的服务");
+    assert.equal(log.apps[0].closed, true, "旧服务必须被停掉");
+    assert.equal(log.apps[1].closed, false, "新服务不能被关");
+
+    await cleanupPlugin();
+  });
+
+  test("新会话启动后，旧会话迟到的 unregister 不得关掉新 live", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const first = makePluginCtx({ port: 19304 });
+    await PLUGIN.register(first.ctx);
+    const oldSession = PLUGIN.__test.getSession();
+    await startTool(first.ctx).execute({ action: "start" });
+
+    const second = makePluginCtx({ port: 19305 });
+    await PLUGIN.register(second.ctx);
+    await startTool(second.ctx).execute({ action: "start" });
+
+    const newLive = PLUGIN.__test.getRuntime().live;
+    assert.equal(newLive.port, 19305);
+
+    await PLUGIN.unregister(oldSession); // 旧会话迟到的 dispose
+
+    assert.equal(PLUGIN.__test.getRuntime().live, newLive, "新 live 不能被旧 dispose 摘掉");
+    assert.equal(newLive.app.closed, false, "新服务也不能被关");
+    assert.equal(log.apps.length, 2);
+
+    await cleanupPlugin();
+  });
+
+  test("旧会话启动未完成时 register 新会话：旧启动不得覆盖新 live", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    const gate = deferred();
+    log.listenGates.push(gate);
+    PLUGIN.__test.setServerFactory(factory);
+
+    const first = makePluginCtx({ port: 19306 });
+    await PLUGIN.register(first.ctx);
+    const pendingStart = startTool(first.ctx).execute({ action: "start" });
+    await waitUntil(() => log.listenCount === 1, "旧会话进入 listen");
+
+    const second = makePluginCtx({ port: 19307 });
+    await PLUGIN.register(second.ctx);
+
+    gate.resolve();
+    const firstText = await pendingStart;
+
+    assert.doesNotMatch(firstText, /直播挂件已启动/, "旧启动不该报成功");
+    assert.equal(log.apps.length, 1, "旧启动应该被取消，不留服务");
+    assert.equal(log.apps[0].closed, true, "半成品监听要自己收掉");
+    assert.equal(PLUGIN.__test.getRuntime().live, null, "旧启动不得占用 live");
+
+    const secondText = await startTool(second.ctx).execute({ action: "start" });
+    assert.match(secondText, /直播挂件已启动/);
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19307);
+
+    await cleanupPlugin();
+  });
+
+  test("旧会话停止与新会话启动交错：不会同时存在两份服务", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const first = makePluginCtx({ port: 19308 });
+    await PLUGIN.register(first.ctx);
+    await startTool(first.ctx).execute({ action: "start" });
+    assert.equal(log.apps.length, 1);
+
+    // 让旧服务的 close 停在中间：退场还没结束
+    const closeGate = deferred();
+    log.closeGate = closeGate;
+
+    const second = makePluginCtx({ port: 19309 });
+    await PLUGIN.register(second.ctx); // 触发 retire，卡在 close
+
+    const startPromise = startTool(second.ctx).execute({ action: "start" });
+    await tick();
+    await tick();
+    assert.equal(log.apps.length, 1, "旧服务退场期间不得先建新监听");
+
+    closeGate.resolve();
+    const text = await startPromise;
+
+    assert.match(text, /直播挂件已启动/);
+    assert.equal(log.apps.length, 2);
+    assert.equal(log.apps[0].closed, true);
+    assert.equal(log.apps[1].closed, false);
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19309);
+
+    await cleanupPlugin();
+  });
+
+  test("正常 register → start → restart → unregister 全链路仍然通过", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const { ctx } = makePluginCtx({ port: 19310 });
+    await PLUGIN.register(ctx);
+    const tool = startTool(ctx);
+
+    assert.match(await tool.execute({ action: "start" }), /直播挂件已启动/);
+    assert.match(await tool.execute({ action: "restart" }), /直播挂件已启动/);
+    assert.equal(log.apps.length, 2);
+    assert.equal(log.closeCount, 1);
+
+    await PLUGIN.unregister();
+
+    const runtime = PLUGIN.__test.getRuntime();
+    assert.equal(runtime.live, null);
+    assert.equal(runtime.starting, null);
+    assert.equal(runtime.startingSession, null);
+    assert.equal(log.apps[1].closed, true, "最后一份服务也要关掉");
+
+    await cleanupPlugin();
+  });
+
+  test("重复 unregister 幂等", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const { ctx } = makePluginCtx({ port: 19311 });
+    await PLUGIN.register(ctx);
+    await startTool(ctx).execute({ action: "start" });
+
+    await PLUGIN.unregister();
+    await PLUGIN.unregister();
+    await PLUGIN.unregister();
+
+    assert.equal(log.apps.length, 1);
+    assert.equal(log.apps[0].closed, true);
+    assert.equal(PLUGIN.__test.getRuntime().live, null);
+
+    await cleanupPlugin();
+  });
+
+  test("启动失败时返回失败文案，不谎报已启动", async () => {
+    PLUGIN.__test.setServerFactory(() => ({
+      config: { port: 19312 },
+      state: {},
+      hub: { size: 0, broadcast() {} },
+      async listen() {
+        throw new Error("boom");
+      },
+      async close() {},
+    }));
+
+    const { ctx } = makePluginCtx({ port: 19312 });
+    await PLUGIN.register(ctx);
+    const text = await startTool(ctx).execute({ action: "start" });
+
+    assert.match(text, /起不来/);
+    assert.doesNotMatch(text, /直播挂件已启动/);
+    assert.equal(PLUGIN.__test.getRuntime().live, null);
+
+    await cleanupPlugin();
+  });
+});
+
+/* ---------------------------------------------------------- A4.1 open() */
+
+describe("批 A4.1 · open() 的会话归属（index.cjs）", () => {
+  afterEach(async () => {
+    await cleanupPlugin();
+  });
+
+  test("正常 open：返回本次启动的地址", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const { ctx } = makePluginCtx({ port: 19321 });
+    await PLUGIN.register(ctx);
+
+    const url = await PLUGIN.open();
+
+    assert.equal(url, "http://127.0.0.1:19321/");
+    assert.equal(log.apps.length, 1);
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19321);
+
+    await cleanupPlugin();
+  });
+
+  test("未注册时 open：返回 null，不起服务", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const url = await PLUGIN.open();
+
+    assert.equal(url, null);
+    assert.equal(log.apps.length, 0);
+
+    await cleanupPlugin();
+  });
+
+  test("open 卡在 listen 时被停用并换会话：不返回新会话地址", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    const gate = deferred();
+    log.listenGates.push(gate);
+    PLUGIN.__test.setServerFactory(factory);
+
+    const first = makePluginCtx({ port: 19322 });
+    await PLUGIN.register(first.ctx);
+
+    const openPromise = PLUGIN.open();
+    await waitUntil(() => log.listenCount === 1, "open 进入 listen");
+
+    // 停用旧会话：它会等这次 listen 收尾，所以不 await
+    const unregisterPromise = PLUGIN.unregister();
+
+    const second = makePluginCtx({ port: 19323 });
+    await PLUGIN.register(second.ctx);
+    const startPromise = startTool(second.ctx).execute({ action: "start" });
+
+    gate.resolve();
+    await unregisterPromise;
+
+    const url = await openPromise;
+    const startText = await startPromise;
+
+    assert.equal(url, null, "旧 open 不得返回任何地址，更不能是新会话的");
+    assert.match(startText, /直播挂件已启动/);
+
+    const runtime = PLUGIN.__test.getRuntime();
+    assert.equal(runtime.live.port, 19323, "新会话的服务要保持可用");
+    assert.equal(runtime.live.app.closed, false, "新服务不能被旧 open 关掉");
+    assert.equal(log.apps.length, 2, "只该有两份：旧半成品 + 新服务");
+
+    await cleanupPlugin();
+  });
+});
+
+/* ---------------------------------------------------------- A4-2 GC */
+
+/**
+ * 可控时钟；gcIntervalMs=0，测试手动触发 GC。
+ *
+ * 注意：这里测的是「同一个 interaction 实例上就地改 cfg」时的 GC 行为。
+ * 生产路径里改弹幕配置会走 applySettingsFromPanel → rewireRuntime，
+ * 先 teardownWired() 再新建一个 interaction，旧 Map 直接随实例丢弃。
+ * 所以这组用例证明的是 GC 读取的是实时配置，不代表生产配置更新会保留旧记录。
+ */
 function makeEngine(danmaku = {}) {
   let current = 10_000_000_000;
   const clock = {
@@ -447,6 +778,43 @@ describe("批 A.4 · 互动引擎 GC 窗口（interact.cjs）", () => {
     engine.__test.collectGarbage();
     assert.equal(engine.__test.mapSizes().userSayAt, 0, "窗口缩短后旧记录应当被清掉");
     assert.equal(engine.__test.mapSizes().textAt, 0, "窗口缩短后旧记录应当被清掉");
+  });
+
+  test("giftAt 窗口动态延长：已有礼物记录不提前失效", () => {
+    const { engine, clock } = makeEngine({
+      userCooldownSec: 1,
+      dedupeWindowSec: 1,
+      gift: { userCooldownSec: 30, thanks: false },
+    });
+
+    engine.handleGift({ uid: "g1", user: "观众A", giftName: "礼物", price: 1, num: 1 });
+    assert.equal(engine.__test.mapSizes().giftAt, 1);
+
+    clock.advance(60_000); // 已经超过最初 30 秒
+    engine.config.gift.userCooldownSec = 1800;
+
+    engine.__test.collectGarbage();
+    assert.equal(engine.__test.mapSizes().giftAt, 1, "窗口延长后礼物记录不得被提前删除");
+
+    clock.advance(1_800_001); // 超过新的 1800 秒
+    engine.__test.collectGarbage();
+    assert.equal(engine.__test.mapSizes().giftAt, 0, "超过新窗口后应当被清掉");
+  });
+
+  test("giftAt 窗口动态缩短：旧记录不会无限期保留", () => {
+    const { engine, clock } = makeEngine({
+      userCooldownSec: 1,
+      dedupeWindowSec: 1,
+      gift: { userCooldownSec: 3600, thanks: false },
+    });
+
+    engine.handleGift({ uid: "g1", user: "观众A", giftName: "礼物", price: 1, num: 1 });
+
+    clock.advance(120_000);
+    engine.config.gift.userCooldownSec = 10;
+
+    engine.__test.collectGarbage();
+    assert.equal(engine.__test.mapSizes().giftAt, 0, "窗口缩短后旧礼物记录应当被清掉");
   });
 
   test("GC 定时器在 stop 时被正确清理", () => {

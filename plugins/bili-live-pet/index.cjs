@@ -126,20 +126,28 @@ let bridge = null;
 let inter = null;
 let aiEngine = null;
 let starting = null;
-/** 每次 stopLive() 自增；用来让尚未完成的启动作废 */
-let startEpoch = 0;
 
 /**
  * 插件会话：register 时新建一个，unregister / 宿主 abort 之后立刻失效。
  *
  * restart 这类要跨 await 的操作在开始时抓住自己的会话，续体恢复后再问一次
- * 「我还是当前这个会话吗」。只靠 startEpoch 不够 —— 停用之后重新启用会换一个
- * 新会话，旧续体不该拿新会话的启动权。
+ * 「我还是当前这个会话吗」。停用之后重新启用会换一个新会话，旧续体不该拿
+ * 新会话的启动权。
+ *
+ * 每个会话自带 epoch：stopLive(session) 只推进这一个会话的 epoch，所以
+ * 旧会话的停止不会误伤正在启动的新会话。
  */
 let activeSession = null;
 let sessionSeq = 0;
 /** 当前 starting 属于哪个会话 */
 let startingSession = null;
+/**
+ * 旧会话的服务正在退场。
+ *
+ * 新会话启动前要等它收干净：同一时刻只允许存在一份 HTTP 监听，
+ * 不能旧服务还没关就再起一份。
+ */
+let retiring = null;
 
 /** 最近发生的事，给对话层看；只在内存里滚 */
 const recent = [];
@@ -515,12 +523,39 @@ function isSessionActive(session) {
   return true;
 }
 
-/** 起服务；重复调用直接返回已有的那份 */
+/**
+ * 起服务；重复调用直接返回本会话已有的那份。
+ *
+ * 所有权规则：live.session 必须等于传进来的 session，别的会话的服务一律不认。
+ * 旧会话的服务还活着时，先把它停干净再起自己这份 —— 同一时刻只留一份 HTTP 监听。
+ */
 async function startLive(session = activeSession) {
   // 会话已经失效（插件被停用 / abort / 已换新会话）：一次都不该起
   if (!isSessionActive(session)) return null;
 
-  if (live) return live;
+  // 上一轮换下来的旧服务正在退场：等它收干净，不能两份并存
+  if (retiring) {
+    try {
+      await retiring;
+    } catch {
+      /* 退场失败与新会话无关 */
+    }
+    if (!isSessionActive(session)) return null;
+  }
+
+  if (live) {
+    // 本会话自己的服务：直接复用
+    if (live.session === session) return live;
+
+    // 旧会话的服务还活着。先停掉它再起自己的，别让两份监听同时存在
+    await stopLive(live.session);
+    if (!isSessionActive(session)) return null;
+    if (live) {
+      // 停完已经被别的会话接手了：这次不抢
+      return live.session === session ? live : null;
+    }
+  }
+
   if (starting) {
     if (startingSession === session) return starting;
 
@@ -531,12 +566,14 @@ async function startLive(session = activeSession) {
       /* 旧会话的失败与这次无关 */
     }
     if (!isSessionActive(session)) return null;
-    if (live) return live;
+    if (live) return live.session === session ? live : null;
     if (starting) return null;
   }
 
-  // stopLive() 会改这个值；启动途中发现它变了，就把刚起来的服务原地收掉
-  const epoch = startEpoch;
+  // stopLive(session) 会推进本会话的 epoch；启动途中发现它变了就原地收掉
+  const epoch = session.epoch;
+  // 捕获端口：listen 期间别的会话可能改掉全局 cfg
+  const wantedPort = cfg.port;
   let myLive = null;
 
   const task = (async () => {
@@ -544,7 +581,7 @@ async function startLive(session = activeSession) {
     if (!isSessionActive(session)) return null;
 
     const app = createServerImpl({
-      port: cfg.port,
+      port: wantedPort,
       personRatio: cfg.personRatio,
       modelZoom: cfg.modelZoom,
       scale: cfg.scale,
@@ -555,10 +592,10 @@ async function startLive(session = activeSession) {
       applySettings: applySettingsFromPanel,
     });
 
-    const port = await listenWithFallback(app, cfg.port);
+    const port = await listenWithFallback(app, wantedPort);
 
-    // 会话失效或 stopLive 已经推进过 epoch：别把监听留在后台，也别接运行时
-    if (epoch !== startEpoch || !isSessionActive(session)) {
+    // 本会话被停用过、或已经失效：别把监听留在后台，也别接运行时
+    if (epoch !== session.epoch || !isSessionActive(session)) {
       try {
         await app.close();
       } catch {
@@ -573,7 +610,7 @@ async function startLive(session = activeSession) {
     inter = wireInteraction(app);
     bridge = wireDanmaku(app);
 
-    myLive = { app, port, base };
+    myLive = { app, port, base, session };
     live = myLive;
     startedAt = Date.now();
 
@@ -583,7 +620,7 @@ async function startLive(session = activeSession) {
   })()
     .catch((e) => {
       log("挂件服务起不来", e && e.message ? e.message : String(e));
-      // 只有这次启动确实接管过 live 才清；别把新会话刚起的服务抹掉
+      // 只有这次启动确实接管过 live 才清；别把别的会话起的服务抹掉
       if (live && live === myLive) live = null;
       throw e;
     })
@@ -641,31 +678,65 @@ function rewireRuntime(app) {
   log("运行时已按新配置重建");
 }
 
-async function stopLive() {
-  // 让还在 listen 的启动作废；它会自己把半成品服务关掉
-  startEpoch += 1;
-  const pending = starting;
+/**
+ * 停掉一个会话拥有的服务与启动任务。
+ *
+ * session 省略时按 activeSession 算；两者都没有时停掉当前全部（兜底）。
+ * 只动属于该会话的资源：别的会话刚起来的服务不会被误关。
+ */
+async function stopLive(session = null) {
+  const target = session || activeSession;
 
-  const had = live;
-  live = null;
-  teardownWired();
+  const ownedLive = live && (!target || live.session === target) ? live : null;
+  const ownedStarting =
+    starting && (!target || startingSession === target) ? starting : null;
 
-  if (pending) {
+  // 让这个会话还在 listen 的启动作废；不碰别的会话的 epoch
+  if (target) target.epoch += 1;
+  else if (startingSession) startingSession.epoch += 1;
+
+  if (ownedLive) {
+    live = null;
+    teardownWired();
+  }
+
+  if (ownedStarting) {
     try {
-      await pending;
+      await ownedStarting;
     } catch {
       /* 启动本来就失败了，这里不用再报 */
     }
   }
 
-  if (had) {
+  if (ownedLive) {
     try {
-      await had.app.close();
+      await ownedLive.app.close();
     } catch (e) {
       log("关服务出错", e && e.message ? e.message : String(e));
     }
     log("挂件服务已停止");
   }
+}
+
+/**
+ * 让旧会话退场：它攥着的服务与启动任务都收掉。
+ *
+ * 不阻塞调用方（register 里是 fire-and-forget），但新的启动会等 retiring，
+ * 保证「旧服务关干净」之后才建新监听。
+ */
+function retireSession(session) {
+  if (!session) return Promise.resolve();
+
+  const task = stopLive(session)
+    .catch(() => {
+      /* 退场失败不该拖住后来的人 */
+    })
+    .finally(() => {
+      if (retiring === task) retiring = null;
+    });
+
+  retiring = task;
+  return task;
 }
 
 /** 改了会影响连接的配置（房间号 / 开关）之后重建弹幕桥 */
@@ -1235,8 +1306,10 @@ function describeRecent(item) {
 
 async function register(ctx) {
   // 重新启用时旧会话立刻作废：旧续体不会再碰这次的服务
-  if (activeSession) activeSession.disposed = true;
-  const session = { id: ++sessionSeq, ctx: ctx || null, disposed: false };
+  const previous = activeSession;
+  if (previous) previous.disposed = true;
+
+  const session = { id: ++sessionSeq, ctx: ctx || null, disposed: false, epoch: 0 };
   activeSession = session;
 
   currentCtx = ctx;
@@ -1307,6 +1380,9 @@ async function register(ctx) {
     }
   }
 
+  // 旧会话还攥着服务的话让它退场。不等它结束，但新的启动会等（见 startLive）
+  if (previous) retireSession(previous);
+
   try {
     ctx.onDispose(() => {
       void unregister(session);
@@ -1320,35 +1396,51 @@ async function register(ctx) {
  * 停用插件。
  *
  * session 是 register 时交给宿主 onDispose 的那个会话；不带参数时表示
- * 「不管是谁，停掉当前这份」。旧会话迟到的 dispose 只作废它自己，
- * 不能把后来新启用的插件一并停掉。
+ * 「停掉当前这份」。旧会话迟到的 dispose 只回收它自己名下的资源，
+ * 不会把后来新启用的插件一并停掉。
  */
 async function unregister(session) {
+  // 旧会话迟到的 dispose：作废它自己，只收它自己的服务
   if (session && session !== activeSession) {
     session.disposed = true;
+    await stopLive(session);
     return;
   }
 
-  const current = activeSession;
-  if (current) current.disposed = true;
+  const target = activeSession;
+  if (target) target.disposed = true;
   activeSession = null;
 
   currentCtx = null;
-  await stopLive();
+  await stopLive(target);
   recent.length = 0;
   startedAt = 0;
   log("已停用");
 }
 
-/** 插件卡片的「打开」：起服务并把预览页丢给系统浏览器 */
+/**
+ * 插件卡片的「打开」：起服务并把预览页丢给系统浏览器。
+ *
+ * 会话在入口处捕获，之后不再回头读 activeSession / live / cfg：中途被停用
+ * 或换了新会话，这次调用一律作废并返回 null。地址只从本次启动拿到的服务对象
+ * 派生，不去猜模块级状态当前指向谁。
+ */
 async function open() {
+  const session = activeSession;
+  if (!isSessionActive(session)) return null;
+
+  let service = null;
   try {
-    await startLive();
+    service = await startLive(session);
   } catch {
-    /* 起不来也继续，下面会打开失败提示 */
+    /* 起不来也继续；下面按「没有可用的服务」处理 */
   }
 
-  const url = live ? `${live.base}/` : `http://127.0.0.1:${cfg.port}/`;
+  // await 之后重新确认：还是同一场，而且拿到的是这场自己的服务
+  if (!isSessionActive(session)) return null;
+  if (!service || service.session !== session) return null;
+
+  const url = `${service.base}/`;
   try {
     const { shell } = require("electron");
     if (shell && typeof shell.openExternal === "function") shell.openExternal(url);
@@ -1386,9 +1478,10 @@ const __test = {
   },
   startLive,
   stopLive,
+  retireSession,
   isSessionActive,
   getSession: () => activeSession,
-  getRuntime: () => ({ live, bridge, inter, starting, startingSession }),
+  getRuntime: () => ({ live, bridge, inter, starting, startingSession, retiring }),
 };
 
 module.exports = { register, unregister, open, __test };
