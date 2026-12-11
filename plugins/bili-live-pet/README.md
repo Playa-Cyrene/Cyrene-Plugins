@@ -576,7 +576,7 @@ curl http://127.0.0.1:8848/api/stats
 | 命令 | 跑什么 | 耗时 |
 |---|---|---|
 | `node tools/test-plugin.cjs` | 插件入口、工具注册、服务启停、SSE（62 项，自己起停） | 约 8 秒 |
-| `node tools/test-security.cjs` | 接口鉴权、运行令牌、参考音频路径、配置完整性、真实持久化链路（51 项，自己起停） | 约 1 秒 |
+| `node tools/test-security.cjs` | 接口鉴权、运行令牌、参考音频路径、配置完整性、真实持久化链路、弹幕拆包（78 项，自己起停） | 约 1 秒 |
 | `node tools/selftest.cjs` | 静态资源、接口、SSE 推送（要服务已在跑） | 几秒 |
 | `node tools/test-interact.cjs` | 互动规则的 44 项单元测试（不用起服务） | 1 秒 |
 | `node tools/test-e2e.cjs` | 起服务 + 演练弹幕 + 收 SSE + 查统计（27 项，自己关服务） | 约 15 秒 |

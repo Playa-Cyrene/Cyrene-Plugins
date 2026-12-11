@@ -914,11 +914,20 @@ function buildTools() {
         const a = args || {};
         const action = String(a.action || "show").toLowerCase();
 
-        if (action === "on") cfg.danmaku.enabled = true;
-        if (action === "off") cfg.danmaku.enabled = false;
-
+        // 开关先在副本上改。直接写 cfg.danmaku.enabled 的话，
+        // storage.set 失败时内存已经改了、磁盘还是旧的，
+        // 运行中的弹幕桥也会被这里误认为「状态变了」而去重建。
         const patch = { danmaku: { ...cfg.danmaku } };
-        let touched = action === "on" || action === "off";
+        let touched = false;
+
+        if (action === "on") {
+          patch.danmaku.enabled = true;
+          touched = true;
+        }
+        if (action === "off") {
+          patch.danmaku.enabled = false;
+          touched = true;
+        }
 
         if (a.roomId != null) {
           patch.danmaku.roomId = Math.round(clampNumber(a.roomId, 1, 999999999, patch.danmaku.roomId));

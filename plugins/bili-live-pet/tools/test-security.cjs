@@ -17,6 +17,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { createServer } = require("../server/app.cjs");
+const { startDanmakuBridge } = require("../server/danmaku.cjs");
 const { deepMerge, buildNextConfig, assertConfigShape } = require("../server/config-guard.cjs");
 // start.cjs 只在直接运行时才起服务，被 require 时只暴露纯函数
 const { buildStandaloneConfig: startStandalone } = require("../start.cjs");
@@ -974,5 +975,303 @@ describe("安装子进程的环境变量", () => {
       PLUGIN.__test.setExecFile(null);
       await PLUGIN.unregister();
     }
+  });
+});
+
+/* ---------------------------------------------------------- 弹幕负载解析 */
+
+describe("弹幕负载解析（danmaku.cjs）", () => {
+  // 走 startDanmakuBridge 的真实闭包：__testSink 只跳过联网，
+  // 拆包与分发的还是同一条实现。
+  function makeSink() {
+    const seen = {
+      danmaku: [],
+      gift: [],
+      superChat: [],
+      enter: [],
+      follow: [],
+      guard: [],
+      like: [],
+      logs: [],
+    };
+    const sink = startDanmakuBridge({
+      roomId: 0,
+      __testSink: true,
+      log: (...args) => seen.logs.push(args.join(" ")),
+      onDanmaku: (e) => seen.danmaku.push(e),
+      onGift: (e) => seen.gift.push(e),
+      onSuperChat: (e) => seen.superChat.push(e),
+      onEnter: (e) => seen.enter.push(e),
+      onFollow: (e) => seen.follow.push(e),
+      onGuard: (e) => seen.guard.push(e),
+      onLike: (e) => seen.like.push(e),
+    });
+    return { sink, seen };
+  }
+
+  const danmakuMsg = (text, user) => ({ cmd: "DANMU_MSG", info: [[], text, [123, user]] });
+
+  test("普通弹幕正常触发回调", () => {
+    const { sink, seen } = makeSink();
+    sink.handlePayloadText(JSON.stringify(danmakuMsg("你好", "小明")));
+    assert.equal(seen.danmaku.length, 1);
+    assert.equal(seen.danmaku[0].text, "你好");
+    assert.equal(seen.danmaku[0].user, "小明");
+  });
+
+  test('正文包含 "}{" 的合法弹幕不被拆坏', () => {
+    const { sink, seen } = makeSink();
+    sink.handlePayloadText(JSON.stringify(danmakuMsg("前}{后", "小明")));
+    assert.equal(seen.danmaku.length, 1, "应当只有一条，不能被切成两段");
+    assert.equal(seen.danmaku[0].text, "前}{后");
+  });
+
+  test('昵称包含 "}{" 的合法事件正常处理', () => {
+    const { sink, seen } = makeSink();
+    sink.handlePayloadText(JSON.stringify(danmakuMsg("嗯", "阿}{花")));
+    assert.equal(seen.danmaku.length, 1);
+    assert.equal(seen.danmaku[0].user, "阿}{花");
+  });
+
+  test("字符串里的转义引号与反斜杠正常解析", () => {
+    const { sink, seen } = makeSink();
+    const payload = JSON.stringify(danmakuMsg('他说"你好"\\路径\\', "小明"));
+    sink.handlePayloadText(payload);
+    assert.equal(seen.danmaku.length, 1);
+    assert.equal(seen.danmaku[0].text, '他说"你好"\\路径\\');
+  });
+
+  test("真正首尾相连的多个文档分别处理", () => {
+    const { sink, seen } = makeSink();
+    const joined = JSON.stringify(danmakuMsg("第一条", "A")) + JSON.stringify(danmakuMsg("第二条", "B"));
+    sink.handlePayloadText(joined);
+    assert.equal(seen.danmaku.length, 2);
+    assert.deepEqual(
+      seen.danmaku.map((e) => e.text),
+      ["第一条", "第二条"],
+    );
+  });
+
+  test("拆包不会在字符串内部误断", () => {
+    const { sink } = makeSink();
+    assert.equal(sink.splitJsonDocuments('[{"a":"}{"}]').length, 1);
+    assert.equal(sink.splitJsonDocuments('{"a":"x"} {"b":"y"}').length, 2);
+    assert.equal(sink.splitJsonDocuments('{"a":{"b":"}"}}').length, 1, "嵌套与字符串里的 } 都不能提前收尾");
+  });
+
+  test("非法 JSON 不会抛错，也不会触发回调", () => {
+    const { sink, seen } = makeSink();
+    for (const bad of ["{不是json", "}{", "null", "123", "", "   ", '{"a":1}garbage']) {
+      assert.doesNotThrow(() => sink.handlePayloadText(bad), `不应因 ${JSON.stringify(bad)} 抛错`);
+    }
+    assert.equal(seen.danmaku.length, 0);
+    assert.equal(seen.gift.length, 0);
+  });
+});
+
+/* ---------------------------------------------------------- 醒目留言删除通知 */
+
+describe("醒目留言：删除通知不当作创建处理", () => {
+  function makeSuperChatSink() {
+    const seen = { superChat: [], motions: [], aiQueue: [], logs: [] };
+    const sink = startDanmakuBridge({
+      roomId: 0,
+      __testSink: true,
+      log: (...args) => seen.logs.push(args.join(" ")),
+      // 真实链路里 onSuperChat 会一路走到互动引擎：发气泡 / 播动作 / 排 AI。
+      // 这里把三条下游都挂上计数，删除通知一律不该碰到它们。
+      onSuperChat: (e) => {
+        seen.superChat.push(e);
+        seen.motions.push(e);
+        seen.aiQueue.push(e);
+      },
+    });
+    return { sink, seen };
+  }
+
+  const createEvent = {
+    cmd: "SUPER_CHAT_MESSAGE",
+    data: {
+      uid: 42,
+      price: 30,
+      message: "加油呀",
+      user_info: { uname: "小明", uid: 42 },
+    },
+  };
+
+  const deleteEvent = {
+    cmd: "SUPER_CHAT_MESSAGE_DELETE",
+    data: { ids: [12345] },
+  };
+
+  test("创建事件仍然触发原有处理逻辑", () => {
+    const { sink, seen } = makeSuperChatSink();
+    sink.handlePayloadText(JSON.stringify(createEvent));
+
+    assert.equal(seen.superChat.length, 1);
+    assert.equal(seen.superChat[0].text, "加油呀");
+    assert.equal(seen.superChat[0].user, "小明");
+    assert.equal(seen.superChat[0].uid, 42);
+    assert.equal(seen.superChat[0].price, 30);
+  });
+
+  test("日文版创建事件同样照常处理", () => {
+    const { sink, seen } = makeSuperChatSink();
+    sink.handlePayloadText(JSON.stringify({ ...createEvent, cmd: "SUPER_CHAT_MESSAGE_JPN" }));
+    assert.equal(seen.superChat.length, 1);
+  });
+
+  test("删除通知不会调用 handleSuperChat 对应的回调", () => {
+    const { sink, seen } = makeSuperChatSink();
+    sink.handlePayloadText(JSON.stringify(deleteEvent));
+    assert.equal(seen.superChat.length, 0, "删除通知不能生成一条空正文的留言");
+  });
+
+  test("删除通知不会生成互动动作", () => {
+    const { sink, seen } = makeSuperChatSink();
+    sink.handlePayloadText(JSON.stringify(deleteEvent));
+    assert.equal(seen.motions.length, 0);
+  });
+
+  test("删除通知不会进入 AI 回复队列", () => {
+    const { sink, seen } = makeSuperChatSink();
+    sink.handlePayloadText(JSON.stringify(deleteEvent));
+    assert.equal(seen.aiQueue.length, 0);
+  });
+
+  test("创建与删除混在一批时只处理创建那条", () => {
+    const { sink, seen } = makeSuperChatSink();
+    sink.handlePayloadText(JSON.stringify(createEvent) + JSON.stringify(deleteEvent));
+    assert.equal(seen.superChat.length, 1);
+    assert.equal(seen.superChat[0].text, "加油呀");
+  });
+});
+
+/* ---------------------------------------------------------- 弹幕开关的持久化原子性 */
+
+describe("弹幕开关的持久化原子性（index.cjs）", () => {
+  const PLUGIN = require("../index.cjs");
+
+  function makeCtx() {
+    const state = {
+      store: {
+        config: {
+          port: 18872,
+          autoStart: false,
+          danmaku: { enabled: false, roomId: 0, blockKeywords: [] },
+          ai: { enabled: false, llm: {}, tts: {}, reply: {} },
+        },
+      },
+      failWith: null,
+      writes: [],
+    };
+    const ctx = {
+      tools: [],
+      storage: {
+        get: () => state.store,
+        set: (key, value) => {
+          if (state.failWith) throw state.failWith;
+          const copy = JSON.parse(JSON.stringify(value));
+          state.store[key] = copy;
+          state.writes.push(copy);
+        },
+      },
+      registerTool(tool) {
+        ctx.tools.push(tool);
+      },
+      registerPromptProvider() {},
+      onDispose() {},
+      log() {},
+      signal: { aborted: false },
+    };
+    return { ctx, state };
+  }
+
+  async function withPlugin(fn) {
+    const { ctx, state } = makeCtx();
+    await PLUGIN.register(ctx);
+    const tool = ctx.tools.find((t) => t.id === "bili-live-pet_danmaku");
+    try {
+      assert.ok(tool, "应当注册了 danmaku 工具");
+      await fn({ tool, state, ctx });
+    } finally {
+      await PLUGIN.unregister();
+    }
+  }
+
+  test("on 成功：存储与内存都变成 true", async () => {
+    await withPlugin(async ({ tool, state }) => {
+      await tool.execute({ action: "on" });
+      assert.equal(PLUGIN.__test.getConfig().danmaku.enabled, true);
+      assert.equal(state.store.config.danmaku.enabled, true);
+      assert.equal(state.writes.length, 1, "应当正好写一次");
+    });
+  });
+
+  test("off 成功：存储与内存都变成 false", async () => {
+    await withPlugin(async ({ tool, state }) => {
+      await tool.execute({ action: "on" });
+      await tool.execute({ action: "off" });
+      assert.equal(PLUGIN.__test.getConfig().danmaku.enabled, false);
+      assert.equal(state.store.config.danmaku.enabled, false);
+    });
+  });
+
+  test("storage.set 抛 ENOSPC：内存与存储都不变", async () => {
+    await withPlugin(async ({ tool, state }) => {
+      state.failWith = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+      await assert.rejects(() => tool.execute({ action: "on" }), /ENOSPC|no space|写入磁盘/);
+
+      assert.equal(PLUGIN.__test.getConfig().danmaku.enabled, false, "内存不能被提前改掉");
+      assert.equal(state.store.config.danmaku.enabled, false, "存储保持原样");
+      assert.equal(state.writes.length, 0, "失败的写入不该留下记录");
+    });
+  });
+
+  test("storage.set 抛权限错误：内存与存储都不变", async () => {
+    await withPlugin(async ({ tool, state }) => {
+      state.failWith = Object.assign(new Error("permission denied"), { code: "EACCES" });
+      await assert.rejects(() => tool.execute({ action: "on" }), /permission|写入磁盘/i);
+
+      assert.equal(PLUGIN.__test.getConfig().danmaku.enabled, false);
+      assert.equal(state.store.config.danmaku.enabled, false);
+    });
+  });
+
+  test("失败之后再次保存，不带入脏状态", async () => {
+    await withPlugin(async ({ tool, state }) => {
+      state.failWith = Object.assign(new Error("permission denied"), { code: "EACCES" });
+      await assert.rejects(() => tool.execute({ action: "on" }));
+
+      // 失败那次不该在内存里留下 enabled=true
+      state.failWith = null;
+      await tool.execute({ action: "off" });
+      assert.equal(PLUGIN.__test.getConfig().danmaku.enabled, false);
+      assert.equal(state.store.config.danmaku.enabled, false);
+
+      await tool.execute({ action: "on" });
+      assert.equal(PLUGIN.__test.getConfig().danmaku.enabled, true);
+      assert.equal(state.store.config.danmaku.enabled, true);
+    });
+  });
+
+  test("其余字段在开关时保持不变", async () => {
+    await withPlugin(async ({ tool, state }) => {
+      await tool.execute({ action: "on", roomId: 1234, blockKeywords: ["广告"] });
+      const saved = state.store.config.danmaku;
+      assert.equal(saved.enabled, true);
+      assert.equal(saved.roomId, 1234);
+      assert.deepEqual(saved.blockKeywords, ["广告"]);
+    });
+  });
+
+  test("持久化失败时走不到重建分支（结构性约束）", () => {
+    // live 为空时测试没法真的造出一个弹幕桥，这里退一步锁住源码顺序：
+    // 在 danmaku 工具的 if (touched) 块里，persistConfig 必须排在 wireInteraction 之前。
+    const src = fs.readFileSync(path.join(PLUGIN_ROOT, "index.cjs"), "utf8");
+    const persistAt = src.indexOf("persistConfig(patch);");
+    const rebuildAt = src.indexOf("inter = wireInteraction(live.app);");
+    assert.ok(persistAt > 0 && rebuildAt > 0, "应当能定位到写入与重建两处代码");
+    assert.ok(persistAt < rebuildAt, "先落盘成功再重建，失败时抛错就中断在这之前");
   });
 });

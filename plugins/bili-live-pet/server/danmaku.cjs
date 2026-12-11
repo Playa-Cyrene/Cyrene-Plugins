@@ -99,6 +99,14 @@ function startDanmakuBridge(opts = {}) {
     }
   }
 
+  /**
+   * 只给回归测试用：不连网络，把真实的拆包与分发函数交出去。
+   * 测试因此走的是同一条实现，不是在测试里另抄一份解析逻辑。
+   */
+  if (opts.__testSink) {
+    return { stop() {}, get roomId() { return 0; }, handlePayloadText, splitJsonDocuments };
+  }
+
   if (!roomInput) {
     status("idle", "没配房间号，弹幕桥不启动");
     return { stop() {}, get roomId() { return 0; } };
@@ -133,15 +141,84 @@ function startDanmakuBridge(opts = {}) {
     return [];
   }
 
+  /**
+   * 解出来的明文可能又是一串首尾相连的 JSON 文档，这里把它们可靠地拆开。
+   *
+   * 逐字符扫描，跟踪「是否在字符串里」「上一字符是不是转义」「括号深度」，
+   * 只有字符串外、深度回到 0 的位置才算一个文档结束。
+   * 这样正文或昵称里出现 } { 也不会被误切。
+   */
+  function splitJsonDocuments(text) {
+    const out = [];
+    let start = -1;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+
+      if (start < 0) {
+        // 文档之间的空白与换行跳过
+        if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") continue;
+        start = i;
+        depth = 0;
+        inString = false;
+        escaped = false;
+      }
+
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === "{" || ch === "[") {
+        depth += 1;
+        continue;
+      }
+      if (ch === "}" || ch === "]") {
+        depth -= 1;
+        if (depth <= 0) {
+          out.push(text.slice(start, i + 1));
+          start = -1;
+          depth = 0;
+        }
+      }
+    }
+
+    // 尾部残缺的一段也交出去，让 JSON.parse 去判定它是否合法
+    if (start >= 0) {
+      const rest = text.slice(start).trim();
+      if (rest) out.push(rest);
+    }
+    return out;
+  }
+
   /** 解出来的明文可能又是一串包，递归拆 */
   function handlePayloadText(text) {
     const trimmed = text.trim();
     if (!trimmed) return;
 
-    // 多条 JSON 直接连在一起时（极少见），按 }{ 切开兜一层
-    const pieces = trimmed.includes("}{") ? trimmed.replace(/\}\{/g, "}\u0000{").split("\u0000") : [trimmed];
+    // 先当单个完整文档解析。正文里带 }{ 时，整体解析能成功，
+    // 就完全不需要切分，也就不会把一条合法消息拆坏。
+    try {
+      dispatch(JSON.parse(trimmed));
+      return;
+    } catch {
+      /* 整体不是单个合法文档，再按连续文档处理 */
+    }
 
-    for (const piece of pieces) {
+    for (const piece of splitJsonDocuments(trimmed)) {
       let msg;
       try {
         msg = JSON.parse(piece);
@@ -153,6 +230,8 @@ function startDanmakuBridge(opts = {}) {
   }
 
   function dispatch(msg) {
+    // JSON.parse("null") 之类会给出非对象，取字段会抛错，直接忽略
+    if (!msg || typeof msg !== "object") return;
     const cmd = String(msg.cmd || "");
 
     if (cmd.startsWith("DANMU_MSG")) {
@@ -207,7 +286,13 @@ function startDanmakuBridge(opts = {}) {
       return;
     }
 
-    if (cmd.startsWith("SUPER_CHAT_MESSAGE")) {
+    /*
+     * 醒目留言：只处理创建通知。
+     * B 站还会推 SUPER_CHAT_MESSAGE_DELETE（房管/主播删掉 SC），
+     * 它没有 message 字段，按创建处理会冒出一条空正文的道谢并进 AI 队列。
+     * SUPER_CHAT_MESSAGE_JPN 是创建通知的日文版，照常处理。
+     */
+    if (cmd.startsWith("SUPER_CHAT_MESSAGE") && cmd !== "SUPER_CHAT_MESSAGE_DELETE") {
       const d = msg.data || {};
       try {
         opts.onSuperChat &&
