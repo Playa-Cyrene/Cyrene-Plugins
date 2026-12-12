@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffd3e6"/>
+      <stop offset="0.55" stop-color="#ff9ecb"/>
+      <stop offset="1" stop-color="#c98ad8"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#g)"/>
+  <!-- 屏幕 -->
+  <rect x="24" y="34" width="80" height="50" rx="9" fill="#fff" fill-opacity="0.92"/>
+  <rect x="34" y="44" width="46" height="6" rx="3" fill="#ff9ecb"/>
+  <rect x="34" y="56" width="34" height="6" rx="3" fill="#ffc2dd"/>
+  <rect x="34" y="68" width="40" height="6" rx="3" fill="#e3b6ef"/>
+  <!-- 屏幕支架 -->
+  <rect x="58" y="84" width="12" height="10" fill="#fff" fill-opacity="0.92"/>
+  <rect x="46" y="94" width="36" height="7" rx="3.5" fill="#fff" fill-opacity="0.92"/>
+  <!-- 爱心 -->
+  <path d="M96 30c-4.2-4.6-11.4-1.5-11.4 4.2 0 4.6 5.7 8.6 11.4 12.4 5.7-3.8 11.4-7.8 11.4-12.4C107.4 28.5 100.2 25.4 96 30z" fill="#ff5f9e"/>
+</svg>

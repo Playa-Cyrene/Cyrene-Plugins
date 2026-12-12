@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>昔涟 · 直播姬浏览器源</title>
+    <style>
+      :root {
+        /* 直播画面里要看得清，文字走白 + 深描边 */
+        --bubble-bg: rgba(24, 16, 28, 0.72);
+        --bubble-border: rgba(255, 190, 220, 0.55);
+        --bubble-text: #fff6fa;
+        --bubble-name: #ffc2dd;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent !important;
+        overflow: hidden;
+        user-select: none;
+        -webkit-user-select: none;
+        -webkit-user-drag: none;
+        cursor: default;
+      }
+
+      #stage {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+      }
+
+      #stage canvas {
+        display: block;
+      }
+
+      /* 头顶气泡 */
+      #bubble {
+        position: absolute;
+        left: 50%;
+        top: 2.5%;
+        transform: translate(-50%, -6px) scale(0.96);
+        max-width: 88%;
+        min-width: 120px;
+        padding: 10px 16px;
+        border-radius: 16px;
+        background: var(--bubble-bg);
+        border: 1.5px solid var(--bubble-border);
+        box-shadow:
+          0 6px 22px rgba(0, 0, 0, 0.45),
+          0 0 22px rgba(255, 150, 200, 0.18);
+        color: var(--bubble-text);
+        font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+        font-size: clamp(15px, 3.6vmin, 26px);
+        line-height: 1.55;
+        letter-spacing: 0.02em;
+        text-align: center;
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+        opacity: 0;
+        pointer-events: none;
+        transition:
+          opacity 0.22s ease,
+          transform 0.22s ease;
+        word-break: break-word;
+        backdrop-filter: blur(6px);
+      }
+
+      #bubble.show {
+        opacity: 1;
+        transform: translate(-50%, 0) scale(1);
+      }
+
+      /* 气泡小尾巴 */
+      #bubble::after {
+        content: "";
+        position: absolute;
+        left: 50%;
+        bottom: -8px;
+        width: 14px;
+        height: 14px;
+        margin-left: -7px;
+        background: var(--bubble-bg);
+        border-right: 1.5px solid var(--bubble-border);
+        border-bottom: 1.5px solid var(--bubble-border);
+        transform: rotate(45deg);
+        border-radius: 0 0 4px 0;
+      }
+
+      #bubbleName {
+        display: block;
+        font-size: 0.78em;
+        color: var(--bubble-name);
+        margin-bottom: 2px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+      }
+
+      #bubbleName:empty {
+        display: none;
+      }
+
+      /* 加载与报错提示：只在调试时看得见，直播时自动消失 */
+      #hint {
+        position: absolute;
+        left: 50%;
+        bottom: 3%;
+        transform: translateX(-50%);
+        padding: 6px 14px;
+        border-radius: 999px;
+        background: rgba(0, 0, 0, 0.55);
+        color: #ffd9ea;
+        font-family: "Microsoft YaHei", system-ui, sans-serif;
+        font-size: 13px;
+        letter-spacing: 0.02em;
+        opacity: 0;
+        transition: opacity 0.25s ease;
+        pointer-events: none;
+        white-space: nowrap;
+        max-width: 92%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      #hint.show {
+        opacity: 1;
+      }
+
+      /* 预览时可以按 H 显示状态，直播时不会出现 */
+      #debug {
+        position: absolute;
+        left: 8px;
+        top: 8px;
+        padding: 4px 8px;
+        border-radius: 8px;
+        background: rgba(0, 0, 0, 0.6);
+        color: #9fe8b0;
+        font-family: Consolas, monospace;
+        font-size: 11px;
+        line-height: 1.5;
+        white-space: pre;
+        display: none;
+        pointer-events: none;
+      }
+
+      body.debug #debug {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage"></div>
+    <div id="bubble"><span id="bubbleName"></span><span id="bubbleText"></span></div>
+    <div id="hint">人家正在醒过来……</div>
+    <div id="debug"></div>
+
+    <!--
+      必须在 vendor 脚本之前补 process。
+      pixi-live2d-display 的 cubism4 运行时里有 Node 习惯的写法，
+      在 Electron 里天然有 process，但在直播姬的 CEF 里没有，
+      会直接抛 ReferenceError: process is not defined 导致模型不加载。
+    -->
+    <script>
+      (function () {
+        if (typeof window.process === "undefined") {
+          window.process = {
+            env: { NODE_ENV: "production" },
+            browser: true,
+            title: "browser",
+            version: "",
+            versions: {},
+            platform: "browser",
+            argv: [],
+            nextTick: function (fn) {
+              setTimeout(fn, 0);
+            },
+          };
+        }
+      })();
+    </script>
+
+    <!-- 顺序不能换：Cubism Core 必须先于 pixi-live2d -->
+    <script src="/assets/vendor/live2dcubismcore.min.js"></script>
+    <script src="/assets/vendor/pixi.min.js"></script>
+    <script src="/assets/vendor/cubism4.min.js"></script>
+    <script src="/overlay.js"></script>
+  </body>
+</html>
