@@ -628,31 +628,35 @@ async function startLive(session = activeSession) {
       applySettings: applySettingsFromPanel,
     });
 
-    const port = await listenWithFallback(app, wantedPort);
+    let port = null;
+    try {
+      port = await listenWithFallback(app, wantedPort);
 
-    // 本会话被停用过、或已经失效：别把监听留在后台，也别接运行时
-    if (epoch !== session.epoch || !isSessionActive(session)) {
-      try {
-        await app.close();
-      } catch {
-        /* 忽略 */
+      // 本会话被停用过、或已经失效：别把监听留在后台，也别接运行时
+      if (epoch !== session.epoch || !isSessionActive(session)) {
+        await closeOrphan(app, port, session);
+        log("启动已取消", `port=${port}`);
+        return null;
       }
-      log("启动已取消", `port=${port}`);
-      return null;
+
+      const base = `http://127.0.0.1:${port}`;
+
+      inter = wireInteraction(app);
+      bridge = wireDanmaku(app);
+
+      myLive = { app, port, base, session };
+      live = myLive;
+      startedAt = Date.now();
+
+      cfg = { ...cfg, port };
+      log("挂件服务已启动", base);
+      return live;
+    } catch (e) {
+      // 接线可能挂了一半运行时，先收干净；半成品服务也按统一追踪关掉
+      teardownWired();
+      await closeOrphan(app, port == null ? wantedPort : port, session);
+      throw e;
     }
-
-    const base = `http://127.0.0.1:${port}`;
-
-    inter = wireInteraction(app);
-    bridge = wireDanmaku(app);
-
-    myLive = { app, port, base, session };
-    live = myLive;
-    startedAt = Date.now();
-
-    cfg = { ...cfg, port };
-    log("挂件服务已启动", base);
-    return live;
   })()
     .catch((e) => {
       log("挂件服务起不来", e && e.message ? e.message : String(e));
@@ -747,6 +751,24 @@ async function closeTracked(entry) {
 
   entry.done = task;
   return task;
+}
+
+/**
+ * 关掉一个还没接进 live 的半成品服务。
+ *
+ * 启动取消、接线失败这些路径上，app 从未成为 live，但它确实已经 listen 过，
+ * 一样要登记进 unclosed：只有 close 真的 resolve 才放行下一次启动。
+ */
+async function closeOrphan(app, port, session) {
+  const entry = {
+    app,
+    port,
+    session: session || null,
+    state: "closing",
+    error: null,
+  };
+  unclosed.push(entry);
+  return closeTracked(entry);
 }
 
 /**
@@ -848,6 +870,26 @@ function retireSession(session) {
     () => {},
   );
   return task;
+}
+
+/**
+ * 等一次退场收尾，最多等 unregisterWaitMs。
+ *
+ * 超时只是让调用方先返回：底层任务照跑，unclosed 照留，下一次启动照样被挡住。
+ * 返回 true 表示在时限内结束，false 表示超时。
+ */
+async function waitForTeardown(task) {
+  let timer = null;
+  const timedOut = await new Promise((resolve) => {
+    timer = setTimeout(() => resolve(true), unregisterWaitMs);
+    if (timer.unref) timer.unref();
+    Promise.resolve(task).then(
+      () => resolve(false),
+      () => resolve(false),
+    );
+  });
+  if (timer) clearTimeout(timer);
+  return !timedOut;
 }
 
 /** 改了会影响连接的配置（房间号 / 开关）之后重建弹幕桥 */
@@ -1511,10 +1553,14 @@ async function register(ctx) {
  * 不会把后来新启用的插件一并停掉。
  */
 async function unregister(session) {
-  // 旧会话迟到的 dispose：作废它自己，只收它自己的服务
+  // 旧会话迟到的 dispose：作废它自己，只收它自己的服务。
+  // 走统一队列，同样有等待上限；超时只让调用方先走，收尾继续在队列里跑。
   if (session && session !== activeSession) {
     session.disposed = true;
-    await stopLive(session);
+    const settled = await waitForTeardown(retireSession(session));
+    if (!settled) {
+      log("旧会话退场超时", `还有 ${unclosed.length} 个服务未确认关闭`);
+    }
     return;
   }
 
@@ -1525,19 +1571,8 @@ async function unregister(session) {
   currentCtx = null;
 
   // 关服务可能一直不回来：等一个上限就返回，但关闭状态照样留在 unclosed 里
-  const stopping = stopLive(target);
-  let timer = null;
-  const timedOut = await new Promise((resolve) => {
-    timer = setTimeout(() => resolve(true), unregisterWaitMs);
-    if (timer.unref) timer.unref();
-    stopping.then(
-      () => resolve(false),
-      () => resolve(false),
-    );
-  });
-  if (timer) clearTimeout(timer);
-
-  if (timedOut) {
+  const settled = await waitForTeardown(retireSession(target));
+  if (!settled) {
     log("停用等待超时", `还有 ${unclosed.length} 个服务未确认关闭`);
   }
 

@@ -874,6 +874,297 @@ describe("批 A4.2 · 退场队列与未确认关闭（index.cjs）", () => {
   });
 });
 
+/* ---------------------------------------------------------- A4.2.1 边界 */
+
+describe("批 A4.2.1 · 统一退场与半成品追踪（index.cjs）", () => {
+  afterEach(async () => {
+    await cleanupPlugin();
+  });
+
+  test("旧会话 unregister 遇到 pending close：有上限，不解除阻断", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const A = makePluginCtx({ port: 19501 });
+    await PLUGIN.register(A.ctx);
+    const oldSession = PLUGIN.__test.getSession();
+    await startTool(A.ctx).execute({ action: "start" });
+
+    const never = deferred();
+    log.apps[0].gate = never;
+
+    // 换成新会话，让 A 变成「旧会话」
+    const B = makePluginCtx({ port: 19502 });
+    await PLUGIN.register(B.ctx);
+
+    const startedAt = Date.now();
+    await PLUGIN.unregister(oldSession); // 旧会话迟到的 dispose
+    const elapsed = Date.now() - startedAt;
+
+    assert.ok(elapsed < 1000, `旧会话 unregister 应当在上限内返回，实际 ${elapsed}ms`);
+    assert.equal(log.apps[0].closeCalled, 1);
+    assert.equal(log.apps[0].closeSettled, 0, "超时不等于关闭成功");
+
+    const after = PLUGIN.__test.getRuntime();
+    assert.equal(after.unclosed.length, 1, "超时后仍要留着追踪");
+    assert.equal(after.unclosed[0].state, "closing");
+    assert.equal(after.live, null);
+
+    // 新会话补一次 start：旧资源没确认关闭，照样不许起
+    const text = await startTool(B.ctx).execute({ action: "start" });
+    assert.doesNotMatch(text, /直播挂件已启动/);
+    assert.equal(log.listenCount, 1, "旧监听还挂着，不得起新监听");
+    assert.equal(log.apps.length, 1);
+  });
+
+  test("旧会话 unregister 遇到 pending starting：有上限且不影响新会话", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    const startGate = deferred();
+    log.listenGates.push(startGate);
+    PLUGIN.__test.setServerFactory(factory);
+
+    const A = makePluginCtx({ port: 19511 });
+    await PLUGIN.register(A.ctx);
+    const oldSession = PLUGIN.__test.getSession();
+    const pendingStart = startTool(A.ctx).execute({ action: "start" });
+    await waitUntil(() => log.listenCount === 1, "旧会话进入 listen");
+
+    // 换会话，A 变成旧会话
+    const B = makePluginCtx({ port: 19512 });
+    await PLUGIN.register(B.ctx);
+
+    const startedAt = Date.now();
+    await PLUGIN.unregister(oldSession);
+    const elapsed = Date.now() - startedAt;
+
+    assert.ok(elapsed < 1000, `旧会话 unregister 应当在上限内返回，实际 ${elapsed}ms`);
+
+    // 放行旧的 listen：旧启动必须自己被取消，不能占用新会话
+    startGate.resolve();
+    const oldText = await pendingStart;
+    assert.doesNotMatch(oldText, /直播挂件已启动/);
+    assert.equal(log.apps.length, 1, "旧启动不得留下服务");
+    assert.equal(log.apps[0].closeSettled, 1, "半成品要被确认关掉");
+    assert.equal(PLUGIN.__test.getRuntime().unclosed.length, 0);
+
+    // 新会话不受旧会话迟到的 dispose 影响
+    const text = await startTool(B.ctx).execute({ action: "start" });
+    assert.match(text, /直播挂件已启动/);
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19512);
+  });
+
+  test("启动中途取消：半成品 close reject 仍被追踪并阻断后续启动", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    const startGate = deferred();
+    log.listenGates.push(startGate);
+    PLUGIN.__test.setServerFactory(factory);
+
+    const A = makePluginCtx({ port: 19521 });
+    await PLUGIN.register(A.ctx);
+    const pendingStart = startTool(A.ctx).execute({ action: "start" });
+    await waitUntil(() => log.listenCount === 1, "A 进入 listen");
+
+    // 这个半成品的 close 会失败
+    log.apps[0].failWith = new Error("orphan close boom");
+
+    const B = makePluginCtx({ port: 19522 });
+    await PLUGIN.register(B.ctx);
+
+    startGate.resolve();
+    const oldText = await pendingStart;
+    assert.doesNotMatch(oldText, /直播挂件已启动/);
+
+    for (let i = 0; i < 6; i += 1) await tick();
+
+    assert.equal(log.apps[0].closeCalled, 1);
+    assert.equal(log.apps[0].closeRejected, 1, "半成品的 close 确实失败了");
+    assert.equal(log.apps[0].closeSettled, 0);
+
+    const runtime = PLUGIN.__test.getRuntime();
+    assert.equal(runtime.unclosed.length, 1, "失败的半成品必须留在追踪里");
+    assert.equal(runtime.unclosed[0].state, "failed");
+    assert.equal(runtime.unclosed[0].port, 19521, "端口要能定位到它");
+
+    const text = await startTool(B.ctx).execute({ action: "start" });
+    assert.doesNotMatch(text, /直播挂件已启动/, "旧的半成品没关掉，新启动必须被挡住");
+    assert.equal(log.listenCount, 1);
+    assert.equal(log.apps.length, 1);
+  });
+
+  test("接线失败：已 listen 的半成品走统一追踪关掉", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+    PLUGIN.__test.setDanmakuFactory(() => {
+      throw new Error("bridge boom");
+    });
+
+    // 开了弹幕，wireDanmaku 才会真的去建桥并抛错
+    const A = makePluginCtx({
+      port: 19531,
+      danmaku: { enabled: true, roomId: 1234, blockKeywords: [] },
+    });
+    await PLUGIN.register(A.ctx);
+
+    const text = await startTool(A.ctx).execute({ action: "start" });
+
+    assert.match(text, /起不来/);
+    assert.doesNotMatch(text, /直播挂件已启动/);
+
+    assert.equal(log.apps.length, 1);
+    assert.equal(log.listenCount, 1);
+    assert.equal(log.apps[0].closeCalled, 1, "接线失败也要把半成品关掉");
+    assert.equal(log.apps[0].closeSettled, 1);
+    assert.equal(log.apps[0].closeRejected, 0);
+    assert.equal(PLUGIN.__test.getRuntime().live, null);
+    assert.equal(PLUGIN.__test.getRuntime().unclosed.length, 0, "关干净就该解除阻断");
+  });
+
+  test("接线失败且半成品 close reject：一样留在追踪里", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+    PLUGIN.__test.setDanmakuFactory(() => {
+      throw new Error("bridge boom");
+    });
+
+    const A = makePluginCtx({
+      port: 19541,
+      danmaku: { enabled: true, roomId: 1234, blockKeywords: [] },
+    });
+    await PLUGIN.register(A.ctx);
+
+    // 让这次创建的 app 的 close 失败
+    const originalFactory = factory;
+    let madeApp = null;
+    PLUGIN.__test.setServerFactory((options) => {
+      madeApp = originalFactory(options);
+      madeApp.failWith = new Error("orphan close boom");
+      return madeApp;
+    });
+
+    const text = await startTool(A.ctx).execute({ action: "start" });
+    assert.match(text, /起不来/);
+    assert.equal(madeApp.closeRejected, 1);
+
+    const runtime = PLUGIN.__test.getRuntime();
+    assert.equal(runtime.unclosed.length, 1);
+    assert.equal(runtime.unclosed[0].state, "failed");
+    assert.equal(runtime.unclosed[0].port, 19541);
+  });
+
+  test("真正的多服务退场：A→B→C→D 逐个确认关闭", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const A = makePluginCtx({ port: 19551 });
+    await PLUGIN.register(A.ctx);
+    await startTool(A.ctx).execute({ action: "start" });
+    assert.equal(log.apps.length, 1);
+    assert.equal(log.listenCount, 1);
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19551);
+    assert.equal(PLUGIN.__test.getRuntime().unclosed.length, 0);
+
+    // ---- A 的 close 卡住，B 起不来
+    const gateA = deferred();
+    log.apps[0].gate = gateA;
+
+    const B = makePluginCtx({ port: 19552 });
+    await PLUGIN.register(B.ctx);
+    assert.doesNotMatch(
+      await startTool(B.ctx).execute({ action: "start" }),
+      /直播挂件已启动/,
+      "A 没关完，B 不能起",
+    );
+    assert.equal(log.apps.length, 1);
+    assert.equal(log.listenCount, 1);
+    assert.equal(log.apps[0].closeCalled, 1);
+    assert.equal(log.apps[0].closeSettled, 0);
+    assert.equal(log.apps[0].closeRejected, 0);
+    assert.equal(PLUGIN.__test.getRuntime().live, null);
+    assert.deepEqual(PLUGIN.__test.getRuntime().unclosed.map((e) => e.state), ["closing"]);
+
+    gateA.resolve();
+    for (let i = 0; i < 6; i += 1) await tick();
+    assert.equal(log.apps[0].closeSettled, 1, "A 必须确认关闭");
+    assert.equal(PLUGIN.__test.getRuntime().unclosed.length, 0);
+
+    // ---- B 建起来
+    assert.match(await startTool(B.ctx).execute({ action: "start" }), /直播挂件已启动/);
+    assert.equal(log.apps.length, 2);
+    assert.equal(log.listenCount, 2);
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19552);
+
+    // ---- B 的 close 卡住，C 起不来
+    const gateB = deferred();
+    log.apps[1].gate = gateB;
+
+    const C = makePluginCtx({ port: 19553 });
+    await PLUGIN.register(C.ctx);
+    assert.doesNotMatch(
+      await startTool(C.ctx).execute({ action: "start" }),
+      /直播挂件已启动/,
+      "B 没关完，C 不能起",
+    );
+    assert.equal(log.apps.length, 2);
+    assert.equal(log.listenCount, 2);
+    assert.equal(log.apps[1].closeCalled, 1);
+    assert.equal(log.apps[1].closeSettled, 0);
+    assert.equal(log.apps[0].closeSettled, 1, "A 保持已关闭");
+    assert.deepEqual(PLUGIN.__test.getRuntime().unclosed.map((e) => e.state), ["closing"]);
+
+    gateB.resolve();
+    for (let i = 0; i < 6; i += 1) await tick();
+    assert.equal(log.apps[1].closeSettled, 1);
+    assert.equal(PLUGIN.__test.getRuntime().unclosed.length, 0);
+
+    // ---- C 建起来
+    assert.match(await startTool(C.ctx).execute({ action: "start" }), /直播挂件已启动/);
+    assert.equal(log.apps.length, 3);
+    assert.equal(log.listenCount, 3);
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19553);
+
+    // ---- C 的 close 卡住，D 起不来
+    const gateC = deferred();
+    log.apps[2].gate = gateC;
+
+    const D = makePluginCtx({ port: 19554 });
+    await PLUGIN.register(D.ctx);
+    assert.doesNotMatch(
+      await startTool(D.ctx).execute({ action: "start" }),
+      /直播挂件已启动/,
+      "C 没关完，D 不能起",
+    );
+    assert.equal(log.apps.length, 3);
+    assert.equal(log.listenCount, 3);
+    assert.equal(log.apps[2].closeCalled, 1);
+    assert.equal(log.apps[2].closeSettled, 0);
+    assert.equal(log.apps[0].closeSettled, 1);
+    assert.equal(log.apps[1].closeSettled, 1);
+    assert.deepEqual(PLUGIN.__test.getRuntime().unclosed.map((e) => e.state), ["closing"]);
+
+    gateC.resolve();
+    for (let i = 0; i < 6; i += 1) await tick();
+    assert.equal(log.apps[2].closeSettled, 1);
+    assert.equal(PLUGIN.__test.getRuntime().unclosed.length, 0);
+
+    // ---- D 最后才起来
+    assert.match(await startTool(D.ctx).execute({ action: "start" }), /直播挂件已启动/);
+    assert.equal(log.apps.length, 4);
+    assert.equal(log.listenCount, 4);
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19554);
+
+    // 全程没有任何一次关闭失败，也没有重复关闭同一个 app
+    for (const app of log.apps) {
+      assert.equal(app.closeRejected, 0);
+      assert.ok(app.closeCalled <= 1, `app@${app.config.port} 被重复关闭了`);
+    }
+    assert.deepEqual(
+      log.apps.map((a) => a.closeSettled),
+      [1, 1, 1, 0],
+      "前三份都确认关闭，最后一份还在跑",
+    );
+  });
+});
+
 /* ---------------------------------------------------------- A4-2 GC */
 
 /**
