@@ -724,13 +724,40 @@ function dropUnclosed(entry) {
   if (i >= 0) unclosed.splice(i, 1);
 }
 
+/** 名单里有没有这个 app 的记录（同一个 app 只留一条） */
+function findUnclosedByApp(app) {
+  for (const entry of unclosed) {
+    if (entry.app === app) return entry;
+  }
+  return null;
+}
+
+/**
+ * 已经确认关掉的 app。
+ *
+ * entry 关闭成功后会从 unclosed 摘掉，光靠名单记不住「这个 app 关过了」。
+ * 启动续体在外层 catch 里再走一次 closeOrphan 时靠它兜住：同一个 app 只关一次。
+ * 用 WeakSet，app 被回收时这条记录跟着消失，不会长住内存。
+ */
+const closedApps = new WeakSet();
+
 /**
  * 关掉一个服务，并且只在 close 真的 resolve 之后才认定它关掉了。
  *
  * close 期间和 close 失败都算「未确认」：entry 留在 unclosed 里，新服务因此起不来。
  * 返回 true 表示确认关闭，false 表示还在跑或者失败了。
+ *
+ * 同一个 entry 正在关的时候再调一次，直接复用那一次：同一个 app 只发起一次 close。
+ * 只有失败之后重试（retryFailedUnclosed）才会重新走一遍。
  */
 async function closeTracked(entry) {
+  if (closedApps.has(entry.app)) {
+    entry.state = "closed";
+    dropUnclosed(entry);
+    return true;
+  }
+  if (entry.state === "closing" && entry.done) return entry.done;
+
   entry.state = "closing";
   entry.error = null;
 
@@ -744,6 +771,7 @@ async function closeTracked(entry) {
       return false;
     }
     entry.state = "closed";
+    closedApps.add(entry.app);
     dropUnclosed(entry);
     log("挂件服务已停止");
     return true;
@@ -758,8 +786,17 @@ async function closeTracked(entry) {
  *
  * 启动取消、接线失败这些路径上，app 从未成为 live，但它确实已经 listen 过，
  * 一样要登记进 unclosed：只有 close 真的 resolve 才放行下一次启动。
+ *
+ * 同一个 app 只登记一条、只关一次。启动续体在外层 catch 里再走进来时，拿的是同一条记录。
  */
 async function closeOrphan(app, port, session) {
+  const existing = findUnclosedByApp(app);
+  if (existing) {
+    // 还在关：等那一次。已经失败过：留给统一重试，别在这里反复 close
+    if (existing.done) return existing.done;
+    return false;
+  }
+
   const entry = {
     app,
     port,
