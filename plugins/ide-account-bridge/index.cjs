@@ -809,13 +809,16 @@ var CredentialCache = class {
    * soft invalidation cannot overwrite it, and it cannot be consumed by an
    * unrelated resolve.
    *
-   * `token` must name the credential the failed request actually used. A
-   * request can outlive an account switch: account A's turn is still in the
-   * air while a catalog refresh has already cached account B. Without the
-   * argument, A's late `sign-in-expired` would mark whatever is cached *now* —
-   * B — as refused, and the valid account would be signed out until its token
-   * changed. So the mark is applied only when the named token is the cached
-   * one.
+   * `token` names the credential the failed request actually used, and the
+   * mark is applied for any non-empty token it names — not only when it is the
+   * cached one. A request can outlive an account switch: account A's turn is
+   * still in the air while a catalog refresh has already cached account B.
+   * Recording A's token matters in both states. If it is still cached, it must
+   * be marked so the next read cannot return it. If it is no longer cached, the
+   * rejection still belongs to that token: dropping it would let a later
+   * resolve pick the same dead token again. What must not happen is the mark
+   * landing on B, which is why the caller passes the token it used rather than
+   * leaving the decision to whatever is cached at that moment.
    *
    * @param options.rejected - `true` when the upstream rejected this credential.
    * @param options.token - the token that request used; required to mark a rejection.
@@ -2156,13 +2159,19 @@ function createQoderShim(options) {
     const modelsRoute = req.method === "GET" && (url === "/v1/models" || url === "/v1/models/");
     if (modelsRoute && typeof refreshCatalog === "function") {
       const haveModels = resolveModels().length > 0;
-      if (!haveModels) {
-        try {
-          await refreshCatalog();
-        } catch (error) {
-          logger?.warn?.(`dsh-connect-qoder: ${region.displayName} \u8BF7\u6C42\u524D\u76EE\u5F55\u5237\u65B0\u5931\u8D25\uFF0C\u4F7F\u7528\u7F13\u5B58\u76EE\u5F55`, error);
-        }
-      }
+      // Always trigger a refresh \u2014 do not gate it on an empty catalog. A
+      // non-empty directory still needs the TTL to be able to fire: gating the
+      // call on `!haveModels` would mean the directory is fetched once and then
+      // never re-checked, so upstream model changes, a partial Trae directory
+      // that needs completing, and a Qoder account switched in the desktop app
+      // would all wait for a restart or a manual refresh. When `haveModels` is
+      // true the request serves immediately and the refresh runs in the
+      // background; `refreshCatalog` returns early on TTL / backoff anyway, so
+      // a fresh directory costs nothing.
+      const refreshed = refreshCatalog().catch((error) => {
+        logger?.warn?.(`dsh-connect-qoder: ${region.displayName} \u8BF7\u6C42\u524D\u76EE\u5F55\u5237\u65B0\u5931\u8D25\uFF0C\u4F7F\u7528\u7F13\u5B58\u76EE\u5F55`, error);
+      });
+      if (!haveModels) await refreshed;
       // A cold-start request that waited on a failed discovery must not be
       // answered with `200 {"data":[]}`: OpenAI-compatible clients cache that
       // as a successful empty roster and stop retrying. `fetchCatalog` swallows
@@ -4010,13 +4019,17 @@ function createTraeShim(options) {
       const modelsRoute = req.method === "GET" && (url === "/v1/models" || url === "/v1/models/");
       if (modelsRoute && typeof refreshCatalog === "function") {
         const haveModels = typeof options.discoveryReady === "function" ? options.discoveryReady() : options.catalog.current().length > 0;
-        if (!haveModels) {
-          try {
-            await refreshCatalog();
-          } catch (error) {
-            options?.logger?.warn?.("dsh-connect-trae: \u8BF7\u6C42\u524D\u6A21\u578B\u76EE\u5F55\u5237\u65B0\u5931\u8D25\uFF0C\u4F7F\u7528\u7F13\u5B58\u76EE\u5F55", error);
-          }
-        }
+        // Always trigger a refresh \u2014 do not gate it on an empty catalog. Same
+        // reason as the Qoder shim: a non-empty directory still needs the TTL
+        // to be able to fire, otherwise a directory fetched once is never
+        // re-checked and partial directories are never completed. When
+        // `haveModels` is true the request serves immediately and the refresh
+        // runs in the background; `refreshCatalog` returns early on TTL /
+        // backoff, so a fresh directory costs nothing.
+        const refreshed = refreshCatalog().catch((error) => {
+          options?.logger?.warn?.("dsh-connect-trae: \u8BF7\u6C42\u524D\u6A21\u578B\u76EE\u5F55\u5237\u65B0\u5931\u8D25\uFF0C\u4F7F\u7528\u7F13\u5B58\u76EE\u5F55", error);
+        });
+        if (!haveModels) await refreshed;
         const serviceable = typeof options.hasServiceableDirectory === "function" ? options.hasServiceableDirectory() : options.catalog.current().length > 0;
         if (!serviceable) {
           return writeError2(res, 503, "model_directory_unavailable", "Trae model directory is not available yet; retry shortly", { "Retry-After": "5" });
