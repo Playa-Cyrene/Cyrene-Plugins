@@ -141,13 +141,29 @@ let activeSession = null;
 let sessionSeq = 0;
 /** 当前 starting 属于哪个会话 */
 let startingSession = null;
+
 /**
- * 旧会话的服务正在退场。
+ * 退场队列的队尾。
  *
- * 新会话启动前要等它收干净：同一时刻只允许存在一份 HTTP 监听，
- * 不能旧服务还没关就再起一份。
+ * 所有 stopLive 串行排队，后一次退场挂在前一次后面，绝不覆盖还没跑完的旧任务。
+ * 新会话启动前等的是这条链的队尾 —— 排在前面的退场全部收完，才轮到自己。
  */
-let retiring = null;
+let retireTail = Promise.resolve();
+
+/**
+ * 尚未确认关闭的服务。
+ *
+ * 只有 app.close() 真的 resolve 才算关掉。close 还在跑（closing）或者已经失败
+ * （failed）的 app 都留在这里，名字和错误一并留着，方便重试和排查。
+ * 只要这份名单非空，新的服务一律不建、不 listen：同一时刻只能有一份 HTTP 监听。
+ */
+const unclosed = [];
+
+/** unregister 最多等多久；超时不代表关闭成功，阻断继续保留 */
+let unregisterWaitMs = 3000;
+
+/** 启动时最多等正在进行的 close 多久；超时同样不算关闭成功 */
+let closeSettleWaitMs = 2000;
 
 /** 最近发生的事，给对话层看；只在内存里滚 */
 const recent = [];
@@ -533,14 +549,33 @@ async function startLive(session = activeSession) {
   // 会话已经失效（插件被停用 / abort / 已换新会话）：一次都不该起
   if (!isSessionActive(session)) return null;
 
-  // 上一轮换下来的旧服务正在退场：等它收干净，不能两份并存
-  if (retiring) {
-    try {
-      await retiring;
-    } catch {
-      /* 退场失败与新会话无关 */
-    }
+  // 有服务正在关：等它关完（有上限），关不干净就不许起新的
+  if (unclosed.length > 0) {
+    await settleClosing();
     if (!isSessionActive(session)) return null;
+
+    // 关失败过的再补一次；成功了就从名单里摘掉
+    if (unclosed.some((e) => e.state === "failed")) {
+      await retryFailedUnclosed();
+      if (!isSessionActive(session)) return null;
+    }
+
+    if (unclosed.length > 0) {
+      log("启动被阻断", `${unclosed.length} 个旧服务尚未确认关闭`);
+      return null;
+    }
+  }
+
+  // 排队退场全部收完才轮到自己：同一时刻只留一份 HTTP 监听
+  try {
+    await retireTail;
+  } catch {
+    /* 队尾已经吞过异常，这里只是兜底 */
+  }
+  if (!isSessionActive(session)) return null;
+  if (unclosed.length > 0) {
+    log("启动被阻断", `${unclosed.length} 个旧服务尚未确认关闭`);
+    return null;
   }
 
   if (live) {
@@ -550,6 +585,7 @@ async function startLive(session = activeSession) {
     // 旧会话的服务还活着。先停掉它再起自己的，别让两份监听同时存在
     await stopLive(live.session);
     if (!isSessionActive(session)) return null;
+    if (unclosed.length > 0) return null;
     if (live) {
       // 停完已经被别的会话接手了：这次不抢
       return live.session === session ? live : null;
@@ -678,6 +714,79 @@ function rewireRuntime(app) {
   log("运行时已按新配置重建");
 }
 
+/** 把某个 app 从「未确认关闭」名单里摘掉 */
+function dropUnclosed(entry) {
+  const i = unclosed.indexOf(entry);
+  if (i >= 0) unclosed.splice(i, 1);
+}
+
+/**
+ * 关掉一个服务，并且只在 close 真的 resolve 之后才认定它关掉了。
+ *
+ * close 期间和 close 失败都算「未确认」：entry 留在 unclosed 里，新服务因此起不来。
+ * 返回 true 表示确认关闭，false 表示还在跑或者失败了。
+ */
+async function closeTracked(entry) {
+  entry.state = "closing";
+  entry.error = null;
+
+  const task = (async () => {
+    try {
+      await entry.app.close();
+    } catch (e) {
+      entry.state = "failed";
+      entry.error = e;
+      log("关闭服务失败", `port=${entry.port}`, e && e.message ? e.message : String(e));
+      return false;
+    }
+    entry.state = "closed";
+    dropUnclosed(entry);
+    log("挂件服务已停止");
+    return true;
+  })();
+
+  entry.done = task;
+  return task;
+}
+
+/**
+ * 等正在进行的 close 收尾，最多等 closeSettleWaitMs。
+ *
+ * 等到的只是「不再进行中」：成功会从 unclosed 摘掉，失败会留成 failed，
+ * 挂着的还是 closing。调用方拿到返回之后再自己去判断能不能起。
+ */
+async function settleClosing() {
+  const closing = unclosed.filter((e) => e.state === "closing" && e.done);
+  if (closing.length === 0) return;
+
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, closeSettleWaitMs);
+    if (timer.unref) timer.unref();
+  });
+
+  try {
+    await Promise.race([Promise.all(closing.map((e) => e.done)), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * 对失败过的、还留着的旧服务再试一次 close。
+ *
+ * 每次启动被阻断时都会跑一遍：成功了就解除阻断，还是失败就继续挡着。
+ * 正在跑（closing）的不重试，免得多挂一条 close。
+ */
+async function retryFailedUnclosed() {
+  const failed = unclosed.filter((e) => e.state === "failed");
+  for (const entry of failed) {
+    if (!unclosed.includes(entry)) continue;
+    log("重试关闭旧服务", `port=${entry.port}`);
+    await closeTracked(entry);
+  }
+}
+
 /**
  * 停掉一个会话拥有的服务与启动任务。
  *
@@ -695,9 +804,19 @@ async function stopLive(session = null) {
   if (target) target.epoch += 1;
   else if (startingSession) startingSession.epoch += 1;
 
+  let entry = null;
   if (ownedLive) {
     live = null;
     teardownWired();
+    // 从这一刻起就算「关闭中」：新启动一律被挡住，直到 close 真的回来
+    entry = {
+      app: ownedLive.app,
+      port: ownedLive.port,
+      session: ownedLive.session,
+      state: "closing",
+      error: null,
+    };
+    unclosed.push(entry);
   }
 
   if (ownedStarting) {
@@ -708,34 +827,26 @@ async function stopLive(session = null) {
     }
   }
 
-  if (ownedLive) {
-    try {
-      await ownedLive.app.close();
-    } catch (e) {
-      log("关服务出错", e && e.message ? e.message : String(e));
-    }
-    log("挂件服务已停止");
+  if (entry) {
+    await closeTracked(entry);
   }
 }
 
 /**
- * 让旧会话退场：它攥着的服务与启动任务都收掉。
+ * 把一次退场排进队列，返回这一条自己的任务。
  *
- * 不阻塞调用方（register 里是 fire-and-forget），但新的启动会等 retiring，
- * 保证「旧服务关干净」之后才建新监听。
+ * 队列串行：后一次退场挂在前一次的尾巴上，绝不覆盖。前一条失败也继续往下走，
+ * 但队尾本身始终是 resolved —— 失败信息留在 unclosed 里，不靠链上传播。
  */
 function retireSession(session) {
   if (!session) return Promise.resolve();
 
-  const task = stopLive(session)
-    .catch(() => {
-      /* 退场失败不该拖住后来的人 */
-    })
-    .finally(() => {
-      if (retiring === task) retiring = null;
-    });
-
-  retiring = task;
+  const run = () => stopLive(session);
+  const task = retireTail.then(run, run);
+  retireTail = task.then(
+    () => {},
+    () => {},
+  );
   return task;
 }
 
@@ -1412,7 +1523,24 @@ async function unregister(session) {
   activeSession = null;
 
   currentCtx = null;
-  await stopLive(target);
+
+  // 关服务可能一直不回来：等一个上限就返回，但关闭状态照样留在 unclosed 里
+  const stopping = stopLive(target);
+  let timer = null;
+  const timedOut = await new Promise((resolve) => {
+    timer = setTimeout(() => resolve(true), unregisterWaitMs);
+    if (timer.unref) timer.unref();
+    stopping.then(
+      () => resolve(false),
+      () => resolve(false),
+    );
+  });
+  if (timer) clearTimeout(timer);
+
+  if (timedOut) {
+    log("停用等待超时", `还有 ${unclosed.length} 个服务未确认关闭`);
+  }
+
   recent.length = 0;
   startedAt = 0;
   log("已停用");
@@ -1480,8 +1608,38 @@ const __test = {
   stopLive,
   retireSession,
   isSessionActive,
+  /** 只给回归测试：把两个等待上限调小，免得真实等几秒 */
+  setWaitMs({ unregister: unreg, closeSettle: settle }) {
+    if (Number.isFinite(Number(unreg))) unregisterWaitMs = Math.max(0, Number(unreg));
+    if (Number.isFinite(Number(settle))) closeSettleWaitMs = Math.max(0, Number(settle));
+  },
+  /**
+   * 只给回归测试：把模块状态清干净，避免上一个用例的失败记录串到下一个。
+   * 不负责关服务，调用方自己保证服务已经 release。
+   */
+  reset() {
+    unclosed.length = 0;
+    retireTail = Promise.resolve();
+    live = null;
+    starting = null;
+    startingSession = null;
+    activeSession = null;
+  },
   getSession: () => activeSession,
-  getRuntime: () => ({ live, bridge, inter, starting, startingSession, retiring }),
+  getRuntime: () => ({
+    live,
+    bridge,
+    inter,
+    starting,
+    startingSession,
+    retireTail,
+    unclosed: unclosed.map((e) => ({
+      port: e.port,
+      sessionId: e.session ? e.session.id : null,
+      state: e.state,
+      error: e.error,
+    })),
+  }),
 };
 
 module.exports = { register, unregister, open, __test };
