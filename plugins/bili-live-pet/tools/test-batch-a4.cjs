@@ -17,6 +17,8 @@ const { test, describe, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 
 const { createInteraction } = require("../server/interact.cjs");
+const { createServer: createRealServer } = require("../server/app.cjs");
+const net = require("node:net");
 const PLUGIN = require("../index.cjs");
 
 /* ---------------------------------------------------------- 通用工具 */
@@ -1368,6 +1370,179 @@ describe("批 A4.2.2 · 半成品关闭幂等与交错边界（index.cjs）", ()
     assert.equal(log.apps.length, 2, "只多出 B 自己那一份");
     assert.equal(log.listenCount, 2);
     assert.equal(PLUGIN.__test.getRuntime().live.port, 19642);
+  });
+});
+
+/* ---------------------------------------------------------- A4.2.3 真实服务 */
+
+/** 占住一段连续端口，返回 { base, blockers }；找不到就换一段再试 */
+async function occupyConsecutivePorts(count) {
+  for (let round = 0; round < 20; round += 1) {
+    const base = 20000 + Math.floor(Math.random() * 20000);
+    const blockers = [];
+    let ok = true;
+    for (let i = 0; i < count; i += 1) {
+      const s = net.createServer(() => {});
+      try {
+        await new Promise((resolve, reject) => {
+          s.once("error", reject);
+          s.listen(base + i, "127.0.0.1", () => {
+            s.removeListener("error", reject);
+            resolve();
+          });
+        });
+        blockers.push(s);
+      } catch {
+        ok = false;
+        try {
+          s.close();
+        } catch {
+          /* 忽略 */
+        }
+        break;
+      }
+    }
+    if (ok && blockers.length === count) return { base, blockers };
+    for (const b of blockers) {
+      await new Promise((r) => b.close(r));
+    }
+  }
+  throw new Error("找不到连续空闲端口，无法构造端口耗尽场景");
+}
+
+async function closeAll(servers) {
+  for (const s of servers) {
+    await new Promise((r) => s.close(r));
+  }
+}
+
+describe("批 A4.2.3 · 真实 HTTP server 的监听与关闭（app.cjs）", () => {
+  test("连续十几个端口都被占：listen 失败不累积 listening 监听器，close 后无残留", async () => {
+    const { base, blockers } = await occupyConsecutivePorts(12);
+    const app = createRealServer({ port: base });
+    const baseline = app.server.listenerCount("listening");
+
+    try {
+      const codes = [];
+      for (let i = 0; i < 12; i += 1) {
+        app.config.port = base + i;
+        try {
+          await app.listen();
+          codes.push("OK");
+        } catch (e) {
+          codes.push(e.code);
+        }
+        // 每一次失败都必须把自己的 listening 监听摘掉，回到基线
+        assert.equal(
+          app.server.listenerCount("listening"),
+          baseline,
+          `第 ${i + 1} 次失败后 listening 监听器不该增长`,
+        );
+        assert.equal(app.server.listenerCount("error"), 0, "error 监听也不该残留");
+      }
+
+      assert.deepEqual(codes, new Array(12).fill("EADDRINUSE"), "12 次都该是端口占用");
+      assert.equal(app.server.listening, false, "始终没有真监听起来");
+
+      await app.close();
+      assert.equal(app.server.listening, false, "close 之后没有监听残留");
+    } finally {
+      await closeAll(blockers);
+    }
+  });
+
+  test("从未 listen 成功就 close：按已关闭处理，不留监听", async () => {
+    const app = createRealServer({ port: 0 });
+    assert.equal(app.server.listening, false);
+
+    await app.close();
+
+    assert.equal(app.server.listening, false, "空壳服务 close 之后仍是未监听");
+    assert.equal(app.server.listenerCount("listening"), 1, "只剩 Node 自己的内部监听");
+  });
+
+  test("端口占用后换一个端口，同一个 server 实例还能正常起来再关掉", async () => {
+    const { base, blockers } = await occupyConsecutivePorts(1);
+    const app = createRealServer({ port: base });
+
+    try {
+      await assert.rejects(() => app.listen(), (e) => e.code === "EADDRINUSE");
+      assert.equal(app.server.listening, false);
+
+      app.config.port = 0; // 让系统分配，避免再撞车
+      const cfg = await app.listen();
+      assert.equal(app.server.listening, true);
+      assert.ok(cfg.port > 0);
+
+      await app.close();
+      assert.equal(app.server.listening, false);
+    } finally {
+      await closeAll(blockers);
+    }
+  });
+});
+
+describe("批 A4.2.3 · failed 记录的显式重试（index.cjs）", () => {
+  afterEach(async () => {
+    await cleanupPlugin();
+  });
+
+  test("重试成功会替换旧的 entry.done，随后新启动不再被挡", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const A = makePluginCtx({ port: 19651 });
+    await PLUGIN.register(A.ctx);
+    await startTool(A.ctx).execute({ action: "start" });
+
+    // 第一次退场失败
+    log.apps[0].failWith = new Error("close boom");
+    const B = makePluginCtx({ port: 19652 });
+    await PLUGIN.register(B.ctx);
+    for (let i = 0; i < 8; i += 1) await tick();
+
+    assert.equal(log.apps[0].closeRejected, 1);
+    assert.equal(PLUGIN.__test.getRuntime().unclosed.length, 1);
+    assert.equal(PLUGIN.__test.getRuntime().unclosed[0].state, "failed");
+
+    // 第二次启动会显式重试一次，这次让它成功
+    log.apps[0].failWith = null;
+    const text = await startTool(B.ctx).execute({ action: "start" });
+
+    assert.match(text, /直播挂件已启动/, "重试成功后应当能起来");
+    assert.equal(log.apps[0].closeCalled, 2, "一次首次关闭 + 一次显式重试");
+    assert.equal(log.apps[0].closeRejected, 1, "失败历史不该被抹掉");
+    assert.equal(log.apps[0].closeSettled, 1);
+    assert.equal(PLUGIN.__test.getRuntime().unclosed.length, 0, "重试成功后解除阻断");
+    assert.equal(PLUGIN.__test.getRuntime().live.port, 19652);
+  });
+
+  test("重试仍失败时 entry.done 被替换，记录继续挡着", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const A = makePluginCtx({ port: 19661 });
+    await PLUGIN.register(A.ctx);
+    await startTool(A.ctx).execute({ action: "start" });
+
+    log.apps[0].failWith = new Error("close boom");
+    const B = makePluginCtx({ port: 19662 });
+    await PLUGIN.register(B.ctx);
+    for (let i = 0; i < 8; i += 1) await tick();
+    assert.equal(log.apps[0].closeRejected, 1);
+
+    // 再启动两次，每次都重试一次、每次都失败
+    for (let round = 0; round < 2; round += 1) {
+      const text = await startTool(B.ctx).execute({ action: "start" });
+      assert.doesNotMatch(text, /直播挂件已启动/);
+    }
+
+    assert.equal(log.apps[0].closeCalled, 3, "首次 + 两次显式重试");
+    assert.equal(log.apps[0].closeRejected, 3);
+    const runtime = PLUGIN.__test.getRuntime();
+    assert.equal(runtime.unclosed.length, 1, "失败记录始终只有一条");
+    assert.equal(runtime.unclosed[0].state, "failed");
+    assert.equal(runtime.live, null);
   });
 });
 

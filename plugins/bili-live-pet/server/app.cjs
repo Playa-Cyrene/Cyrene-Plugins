@@ -803,14 +803,32 @@ function createServer(options = {}) {
     },
     listen() {
       return new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(config.port, config.host, () => {
-          server.removeListener("error", reject);
+        // 自己挂 listening，而不是用 server.listen(port, host, cb) 的回调：
+        // 那个回调是挂在 server 上的 once("listening")，端口被占时不会触发也不会摘掉，
+        // listenWithFallback 连试十几个端口就会在这个 server 上堆一摞死回调
+        // （Node 会报 MaxListenersExceededWarning）。失败时自己摘干净。
+        const onListening = () => {
+          server.removeListener("error", onError);
           const addr = server.address();
           // port 传 0 时由系统分配，这里把真实端口写回去，调用方拼 base 才拼得对
           if (addr && typeof addr === "object") config.port = addr.port;
           resolve(config);
-        });
+        };
+        const onError = (err) => {
+          server.removeListener("listening", onListening);
+          reject(err);
+        };
+
+        server.once("error", onError);
+        server.once("listening", onListening);
+        try {
+          server.listen(config.port, config.host);
+        } catch (e) {
+          // 同步抛出（参数不合法之类）：把刚挂的两个监听摘掉再往外抛
+          server.removeListener("error", onError);
+          server.removeListener("listening", onListening);
+          reject(e);
+        }
       });
     },
     close() {
@@ -822,6 +840,9 @@ function createServer(options = {}) {
         }
       }
       return new Promise((resolve) => {
+        // server 从没 listen 成功时，Node 会给回调一个 ERR_SERVER_NOT_RUNNING。
+        // 那种情况下本来就没有监听资源可回收，按「已关闭」处理是对的：
+        // 半成品服务（listen 失败 / 启动取消）走的正是这条路径。
         server.close(() => resolve());
         // SSE 之外还可能有 keep-alive 的普通连接挂着，不主动断开会让 close 迟迟不回
         try {
