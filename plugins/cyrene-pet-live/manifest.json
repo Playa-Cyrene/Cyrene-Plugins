@@ -1,0 +1,10 @@
+{
+  "apiVersion": 1,
+  "id": "cyrene-pet-live",
+  "name": "昔涟 · 桌面 Live2D 桌宠",
+  "version": "0.6.2",
+  "description": "把昔涟的 Live2D 模型放到桌面上：透明置顶窗、会呼吸眨眼，右键出快捷设置，读屏评价在头顶聊天窗里说出来，还能开语音朗读。",
+  "author": "ripple",
+  "entry": "index.cjs",
+  "icon": "icon.svg"
+}
