@@ -1,0 +1,161 @@
+{
+  "port": 8848,
+  "width": 1920,
+  "height": 1080,
+  "personRatio": 0.98,
+  "modelZoom": 1,
+  "bubbleMs": 6000,
+  "autoStart": true,
+  "danmaku": {
+    "enabled": false,
+    "roomId": 0,
+    "showName": true,
+    "minGapMs": 1500,
+    "maxLength": 60,
+    "userCooldownSec": 20,
+    "dedupeWindowSec": 8,
+    "blockKeywords": [],
+    "keywordReplyEnabled": false,
+    "keywords": [
+      {
+        "match": [
+          "你好",
+          "hi",
+          "hello",
+          "哈喽",
+          "嗨"
+        ],
+        "motion": "wink"
+      },
+      {
+        "match": [
+          "可爱",
+          "好可爱",
+          "卡哇伊"
+        ],
+        "motion": "cute",
+        "expression": "星星眼"
+      },
+      {
+        "match": [
+          "笑",
+          "笑了"
+        ],
+        "motion": "smile",
+        "expression": "开心眼"
+      },
+      {
+        "match": [
+          "唱",
+          "唱歌",
+          "歌"
+        ],
+        "motion": "cute"
+      },
+      {
+        "match": [
+          "?",
+          "？",
+          "为什么",
+          "怎么"
+        ],
+        "expression": "问号"
+      },
+      {
+        "match": [
+          "厉害",
+          "牛",
+          "666"
+        ],
+        "expression": "闪耀"
+      }
+    ],
+    "welcome": {
+      "enabled": false,
+      "minGapMs": 20000,
+      "template": "欢迎 {user} 来到直播间"
+    },
+    "gift": {
+      "thanks": true,
+      "motionMinPrice": 100,
+      "userCooldownSec": 15,
+      "thanksTemplate": "谢谢 {user} 的 {gift}{numText}",
+      "bigMinPrice": 5000,
+      "bigExpression": "星星眼",
+      "bigMotion": "cute",
+      "bigTemplate": "哇！谢谢 {user} 的 {gift}{numText}，人家好开心♪"
+    },
+    "guard": {
+      "enabled": true,
+      "expression": "闪耀",
+      "motion": "smile",
+      "template": "谢谢 {user} 的{level}！"
+    },
+    "superChat": {
+      "enabled": true,
+      "motion": "smile",
+      "ms": 9000
+    }
+  },
+  "ai": {
+    "enabled": true,
+    "llm": {
+      "baseUrl": "https://api.xiaomimimo.com/v1",
+      "apiKey": "",
+      "model": "mimo-v2.6-flash",
+      "temperature": 0.9,
+      "maxTokens": 80,
+      "timeoutMs": 12000,
+      "persona": "",
+      "extraBody": {
+        "thinking": {
+          "type": "disabled"
+        }
+      }
+    },
+    "tts": {
+      "enabled": true,
+      "protocol": "mimo",
+      "baseUrl": "https://api.xiaomimimo.com/v1",
+      "apiKey": "",
+      "path": "/chat/completions",
+      "model": "mimo-v2.5-tts-voiceclone",
+      "voice": "",
+      "format": "wav",
+      "speed": 1,
+      "timeoutMs": 60000,
+      "extraBody": null,
+      "voiceAudioPath": "assets/voice-ref/ref-5s.wav",
+      "voiceAudioRoots": [],
+      "voiceRefMaxSec": 5,
+      "stylePrompt": "清澈空灵的少女音，带轻微气音与尾音颤抖；底色温柔而坚定，表层明亮俏皮，底层有淡淡的哀伤。语速中偏快，句尾自然使用“呀、啦、呢、吗”，以“♪”表示轻快收束，以“……”表示思考与情绪沉淀。亲近时会有克制的撒娇感，自称以“我”为主，“人家”在亲昵时自然出现。避免结构化句式，避免总结式收尾。",
+      "trimSilence": true,
+      "silenceKeepMs": 220,
+      "silenceMinMs": 320,
+      "maxDurationRatio": 2.2,
+      "retryOnTooLong": 1
+    },
+    "reply": {
+      "kinds": {
+        "danmaku": true,
+        "gift": true,
+        "guard": true,
+        "superChat": true,
+        "enter": false
+      },
+      "contextKinds": {
+        "danmaku": true,
+        "gift": false,
+        "guard": false,
+        "superChat": false,
+        "enter": false
+      },
+      "maxChars": 40,
+      "minGapMs": 1200,
+      "queueMax": 4,
+      "contextLines": 6,
+      "retryOn429": 1,
+      "retryWaitMs": 2000
+    }
+  }
+}
