@@ -187,6 +187,14 @@
       "zip": "https://gitee.com/playa0/cyrene-plugins/raw/main/zips/cyrene-blender-0.1.1.zip",
       "sha256": "ca1990fb32799f94f289d5dbf03828307b6c52afa7cc7870a82db4fce17a0859",
       "downloads": 0
+    },
+    {
+      "id": "nenggong-zhiren",
+      "name": "能工智人",
+      "version": "1.0.2",
+      "description": "新增能工智人（Humanity）模型。昔涟负责提问，你负责推理，卡片答案直接成为回复。",
+      "author": "抽卡保底真君",
+      "homepage": "https://github.com/Playa-Cyrene/Cyrene-Plugins/tree/main/plugins/nenggong-zhiren"
     }
   ]
 }
