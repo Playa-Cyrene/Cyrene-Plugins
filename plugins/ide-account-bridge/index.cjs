@@ -686,31 +686,86 @@ var CredentialCache = class {
     this.loadEnv = loadEnv;
     this.exchangePat = exchangePat2;
     this.cached = void 0;
-    this.invalid = false;
+    this.rejectedToken = void 0;
+    this.pending = void 0;
+    this.needsReread = false;
     this.reads = 0;
     this.exchanges = 0;
   }
   /**
+   * Usable, and not the credential the upstream already refused.
+   *
+   * This one predicate replaces the `allowCachedFallback` / `rejected` pair.
+   * Both invalidation kinds end up here: a soft one leaves `rejectedToken`
+   * alone (so the cached credential stays reusable), a rejection points it at
+   * the cached token (so it does not).
+   */
+  #isReusable(credential) {
+    if (credential === void 0) return false;
+    if (!isCredentialUsable(credential)) return false;
+    return credential.token !== this.rejectedToken;
+  }
+  /**
    * Resolve the credential to use for a request.
    *
-   * A cached value is reused while it is still usable (see
-   * `isCredentialUsable`); otherwise the app store is read, falling back to a
-   * PAT, and a PAT is exchanged once for a job token.
+   * A cached value is reused while it is still usable and not refused; otherwise
+   * the app store is read, falling back to a PAT, and a PAT is exchanged once
+   * for a job token.
    *
-   * @returns the credential, or `undefined` when this machine has no sign-in.
+   * @returns the credential, or `undefined` when this machine has no usable sign-in.
    */
   async resolve() {
-    if (this.invalid) {
-      this.invalid = false;
-      this.cached = void 0;
-    }
-    if (isCredentialUsable(this.cached)) return this.cached;
+    if (this.pending !== void 0) return this.pending;
+    const flight = this.#resolve().finally(() => {
+      if (this.pending === flight) this.pending = void 0;
+    });
+    this.pending = flight;
+    return flight;
+  }
+  async #resolve() {
+    const reread = this.needsReread;
+    this.needsReread = false;
+    if (!reread && this.#isReusable(this.cached)) return this.cached;
     this.reads += 1;
-    const fromApp = await this.loadApp();
-    const credential = fromApp ?? await this.loadEnv();
+    let fromApp;
+    try {
+      fromApp = await this.loadApp();
+    } catch {
+      // A throw is transient (DPAPI helper hiccup, store briefly locked), not
+      // "the user signed out". Falling through to the PAT here would silently
+      // switch the account serving every request; keep the working credential.
+      if (this.#isReusable(this.cached)) return this.cached;
+      fromApp = void 0;
+    }
+    let credential = fromApp;
     if (credential === void 0) {
+      try {
+        credential = await this.loadEnv();
+      } catch {
+        credential = void 0;
+      }
+    }
+    if (credential === void 0) {
+      if (this.#isReusable(this.cached)) return this.cached;
       this.cached = void 0;
       return void 0;
+    }
+    if (credential.token === this.rejectedToken) {
+      if (credential.source === "env-pat") {
+        this.cached = void 0;
+        return void 0;
+      }
+      let envCredential;
+      try {
+        envCredential = await this.loadEnv();
+      } catch {
+        envCredential = void 0;
+      }
+      if (envCredential === void 0 || envCredential.token === this.rejectedToken) {
+        this.cached = void 0;
+        return void 0;
+      }
+      credential = envCredential;
     }
     if (credential.source === "env-pat") {
       if (this.exchangePat === void 0) {
@@ -718,7 +773,13 @@ var CredentialCache = class {
         return credential;
       }
       this.exchanges += 1;
-      const exchanged = await this.exchangePat(credential);
+      let exchanged;
+      try {
+        exchanged = await this.exchangePat(credential);
+      } catch (error) {
+        if (this.#isReusable(this.cached)) return this.cached;
+        throw error;
+      }
       this.cached = {
         ...credential,
         token: exchanged.token,
@@ -731,14 +792,45 @@ var CredentialCache = class {
     return credential;
   }
   /**
-   * Invalidate the cached credential after an upstream sign-in rejection.
+   * Ask for the cached credential to be re-read on the next `resolve`.
    *
-   * The next `resolve` re-reads the app's store, so a re-sign-in is picked up
-   * without a restart. Called from the shim when the upstream answers with a
-   * sign-in failure.
+   * Two callers mean two different things, and they must not share one policy:
+   *
+   *  - **`rejected` (the shim, after the upstream answered with a sign-in
+   *    failure)** — the credential in hand is known bad. Point `rejectedToken`
+   *    at it so nothing can fall back to it.
+   *  - **soft (a catalog refresh, which re-reads to notice an account switch)**
+   *    — the credential is presumed fine and we merely want to check for a
+   *    newer one. A re-read that fails (DPAPI helper hiccup, store briefly
+   *    unreadable) must leave the working credential serving, or a transient
+   *    lookup failure turns into a 401 storm.
+   *
+   * The two are independent because the rejection is a value, not a flag: a
+   * soft invalidation cannot overwrite it, and it cannot be consumed by an
+   * unrelated resolve.
+   *
+   * `token` names the credential the failed request actually used, and the
+   * mark is applied for any non-empty token it names — not only when it is the
+   * cached one. A request can outlive an account switch: account A's turn is
+   * still in the air while a catalog refresh has already cached account B.
+   * Recording A's token matters in both states. If it is still cached, it must
+   * be marked so the next read cannot return it. If it is no longer cached, the
+   * rejection still belongs to that token: dropping it would let a later
+   * resolve pick the same dead token again. What must not happen is the mark
+   * landing on B, which is why the caller passes the token it used rather than
+   * leaving the decision to whatever is cached at that moment.
+   *
+   * @param options.rejected - `true` when the upstream rejected this credential.
+   * @param options.token - the token that request used; required to mark a rejection.
    */
-  invalidate() {
-    this.invalid = true;
+  invalidate({ rejected = false, token } = {}) {
+    this.needsReread = true;
+    if (!rejected) return;
+    if (typeof token === "string" && token !== "") {
+      this.rejectedToken = token;
+      return;
+    }
+    if (this.cached !== void 0) this.rejectedToken = this.cached.token;
   }
 };
 
@@ -929,7 +1021,7 @@ var CLIENT_TYPE = "5";
 var MACHINE_TYPE = "5";
 var DATA_POLICY = "disagree";
 var QUEUE_WAIT_BUDGET_MS = 12e4;
-var QUEUE_WAIT_MAX_SLEEP_MS = 3e4;
+var QUEUE_WAIT_MAX_SLEEP_MS = 6e4;
 var QUEUE_WAIT_MIN_SLEEP_MS = 1e3;
 var ATTEMPT_TIMEOUT_MS = 6e4;
 var CATALOG_TIMEOUT_MS = 3e4;
@@ -1464,7 +1556,15 @@ async function* streamChat(region, credential, request, signal) {
     }
   };
   const url = chatUrl(region);
-  const bodyBytes = encodeBody(Buffer.from(JSON.stringify(body)));
+  const bodyFor = () => encodeBody(
+    Buffer.from(
+      JSON.stringify({
+        ...body,
+        request_id: import_node_crypto3.default.randomUUID(),
+        business: { ...body.business, id: import_node_crypto3.default.randomUUID() }
+      })
+    )
+  );
   async function* readFrames(response) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -1524,7 +1624,7 @@ async function* streamChat(region, credential, request, signal) {
       }
     }
   }
-  async function openAttempt() {
+  async function openAttempt(bodyBytes) {
     let response;
     const headers = {
       "Content-Type": "application/json",
@@ -1597,7 +1697,7 @@ async function* streamChat(region, credential, request, signal) {
     let first;
     const attemptStartedAt = Date.now();
     try {
-      stream = readFrames(await openAttempt());
+      stream = readFrames(await openAttempt(bodyFor()));
       first = await stream.next();
     } catch (error) {
       waitedMs += Date.now() - attemptStartedAt;
@@ -1644,8 +1744,10 @@ function queueWaitFor(error, waitedMs, attempt) {
   const hinted = Number(error.retryAfterSeconds) > 0 ? Number(error.retryAfterSeconds) * 1e3 : QUEUE_WAIT_MIN_SLEEP_MS;
   const GRACE_ATTEMPTS = 3;
   const escalated = attempt > GRACE_ATTEMPTS ? QUEUE_WAIT_MIN_SLEEP_MS * 2 ** Math.min(attempt - GRACE_ATTEMPTS, 8) : 0;
-  const target = Math.max(hinted, escalated) * (0.75 + Math.random() * 0.5);
+  const target = Math.max(hinted, escalated) * (1 + Math.random() * 0.15);
+  if (hinted > QUEUE_WAIT_MAX_SLEEP_MS) return void 0;
   const clamped = Math.max(QUEUE_WAIT_MIN_SLEEP_MS, Math.min(target, QUEUE_WAIT_MAX_SLEEP_MS));
+  if (hinted > 0 && remaining < hinted) return void 0;
   return Math.min(clamped, remaining);
 }
 function failureMessage(failure, region, status, statusText) {
@@ -1921,7 +2023,11 @@ function originIsLoopback(origin) {
     return false;
   }
 }
-var RETRY_AFTER_MAX_SECONDS = 20;
+// Upper bound for the `Retry-After` we hand downstream. The upstream value is
+// still passed through (the client knows its own tolerance better than we do),
+// but it must stay a plain integer: `String(1e21)` is `"1e+21"`, which is not
+// a legal delta-seconds value and some HTTP parsers reject it outright.
+var RETRY_AFTER_MAX_SECONDS = 3600;
 function retryAfterHeader(error) {
   const seconds = Number(error?.retryAfterSeconds);
   if (!Number.isFinite(seconds) || seconds <= 0) return void 0;
@@ -1966,6 +2072,9 @@ function createQoderShim(options) {
     invalidateCredential,
     region,
     logger,
+    // Called before the two directory-reading routes. Absent on the Pi port,
+    // which refreshes from `auth.apiKey.resolve()` instead.
+    refreshCatalog,
     // Endpoint stability. Both are optional so the Pi port keeps its original
     // per-process behaviour; Cyrene persists them so a model profile survives a
     // restart. `preferredPort` is only a preference — a busy port falls back to
@@ -2043,6 +2152,44 @@ function createQoderShim(options) {
       return;
     }
     const url = req.url ?? "/";
+    // Only `/v1/models` gates on the directory. Chat does not need it: the
+    // request's `model` is passed through as-is when `resolveUpstreamKey`
+    // cannot map it (see `chatCompletions`), so a cold or failed discovery
+    // must not turn a usable chat request into a 503.
+    const modelsRoute = req.method === "GET" && (url === "/v1/models" || url === "/v1/models/");
+    if (modelsRoute && typeof refreshCatalog === "function") {
+      const haveModels = resolveModels().length > 0;
+      // Always trigger a refresh \u2014 do not gate it on an empty catalog. A
+      // non-empty directory still needs the TTL to be able to fire: gating the
+      // call on `!haveModels` would mean the directory is fetched once and then
+      // never re-checked, so upstream model changes, a partial Trae directory
+      // that needs completing, and a Qoder account switched in the desktop app
+      // would all wait for a restart or a manual refresh. When `haveModels` is
+      // true the request serves immediately and the refresh runs in the
+      // background; `refreshCatalog` returns early on TTL / backoff anyway, so
+      // a fresh directory costs nothing.
+      const refreshed = refreshCatalog().catch((error) => {
+        logger?.warn?.(`dsh-connect-qoder: ${region.displayName} \u8BF7\u6C42\u524D\u76EE\u5F55\u5237\u65B0\u5931\u8D25\uFF0C\u4F7F\u7528\u7F13\u5B58\u76EE\u5F55`, error);
+      });
+      if (!haveModels) await refreshed;
+      // A cold-start request that waited on a failed discovery must not be
+      // answered with `200 {"data":[]}`: OpenAI-compatible clients cache that
+      // as a successful empty roster and stop retrying. `fetchCatalog` swallows
+      // upstream failures and leaves the catalog empty, so check the result
+      // rather than the error. Trae has the same guard via
+      // `hasServiceableDirectory`.
+      if (resolveModels().length === 0) {
+        writeError(res, 503, "model_directory_unavailable", "Qoder model directory is not available yet; retry shortly", { "Retry-After": "5" });
+        return;
+      }
+    }
+    if (modelsRoute && typeof refreshCatalog !== "function") {
+      // No refresh hook (Pi port): the catalog is whatever is already there.
+      if (resolveModels().length === 0) {
+        writeError(res, 503, "model_directory_unavailable", "Qoder model directory is not available yet; retry shortly", { "Retry-After": "5" });
+        return;
+      }
+    }
     if (req.method === "GET" && (url === "/healthz" || url === "/healthz/")) {
       sendJson(res, 200, { ok: true });
       return;
@@ -2113,7 +2260,7 @@ function createQoderShim(options) {
       logger?.warn?.(`dsh-connect-qoder: ${region.displayName} upstream failed`, error);
       const signInStale = isStaleCredentialError(error);
       if (signInStale) {
-        invalidateCredential?.();
+        invalidateCredential?.(credential.token);
       }
       if (error?.retryable === true) {
         writeError(res, 503, "rate_limit", String(error?.message ?? error), retryAfterHeader(error));
@@ -2197,7 +2344,7 @@ function createQoderShim(options) {
       const kind = retryable ? "rate_limit" : "upstream_error";
       const message = String(error?.message ?? error);
       if (isStaleCredentialError(error)) {
-        invalidateCredential?.();
+        invalidateCredential?.(credential.token);
       }
       if (retryable) {
         logger?.warn?.(
@@ -2334,6 +2481,7 @@ var CatalogStore = class {
 };
 
 // src/qoder/runtime.js
+var CATALOG_RETRY_AFTER_FAILURE_MS = 60 * 1e3;
 var RegionRuntime = class {
   constructor(region, logger, cacheRoot, endpoints, portIndex = 0) {
     this.region = region;
@@ -2352,6 +2500,8 @@ var RegionRuntime = class {
     });
     this.shim = void 0;
     this.disposed = false;
+    this.catalogPending = void 0;
+    this.catalogFailedAt = 0;
   }
   /** Start the loopback shim; called only when a session or a request needs it. */
   startShim() {
@@ -2363,8 +2513,15 @@ var RegionRuntime = class {
       resolveUpstreamKey: (id) => this.upstreamKey(id),
       resolveAlwaysThinking: (id) => this.entryFor(id)?.alwaysThinking === true,
       resolveEnabledIds: () => [],
-      invalidateCredential: () => this.credentials.invalidate(),
+      // The shim calls this only after the upstream rejected the credential
+      // (`sign-in-expired`), passing the token that request actually used — which
+      // may no longer be the cached one if the account was switched mid-flight.
+      // Catalog refreshes use the soft form below instead.
+      invalidateCredential: (token) => this.credentials.invalidate({ rejected: true, token }),
       logger: this.logger,
+      // Lets a request refresh the directory, mirroring what the Pi port does
+      // from `auth.apiKey.resolve()`. TTL-gated inside `refreshCatalog`.
+      refreshCatalog: () => this.refreshCatalog(),
       ...this.endpoints === void 0 ? {} : {
         secret: this.endpoints.tokenFor(this.region.id),
         preferredPort: this.endpoints.preferredPortFor(this.region.id, this.portIndex)
@@ -2408,16 +2565,108 @@ var RegionRuntime = class {
   entryFor(modelId) {
     return this.catalog.current().find((entry) => entry.id === modelId);
   }
-  /** Fetch a fresh catalog and keep the last good one on failure. */
-  async refreshCatalog(signal) {
-    if (this.catalog.fresh()) return;
-    const credential = await this.resolveCredential();
-    if (credential === void 0) return;
+  /**
+   * Fetch a fresh catalog and keep the last good one on failure.
+   *
+   * Single-flight. An empty catalog or an expired TTL used to make every
+   * concurrent caller run its own `fetchModels`, and the two results raced:
+   * the fetch that *started* first could *finish* last and overwrite the newer
+   * directory, which was then re-cached for another 30 minutes. Reusing the
+   * in-flight promise removes the race by construction — there is only ever
+   * one result to land.
+   *
+   * The signal is honoured only by the flight that creates the slot. A caller
+   * that joins mid-flight is waiting on someone else's fetch and has no claim
+   * on its cancellation; letting a joiner abort it would turn one caller's
+   * timeout into everyone's. In practice the creator is either the warm-up
+   * (which passes `ctx.signal` + `WARM_TIMEOUT_MS`) or the request path (which
+   * passes nothing, and `fetchModels` then applies its own 30s ceiling).
+   *
+   * `force` skips the TTL check so the panel's explicit "refresh" button can
+   * pick up new models inside the 30-minute window, and the 60-second failure
+   * backoff. An in-flight fetch is still shared: it is already asking upstream,
+   * so a second one would only duplicate the call.
+   */
+  async refreshCatalog(signal, { force = false } = {}) {
+    if (this.catalogPending !== void 0) {
+      // A joiner shares the in-flight fetch — it is already asking upstream.
+      // A *forced* caller is the panel's refresh button and expects new data,
+      // so it must not simply inherit the stale result: wait for the flight to
+      // settle, then run one more fetch below.
+      const inflight = this.catalogPending;
+      if (!force) return inflight;
+      try {
+        await inflight;
+      } catch {
+      }
+      // `fetchCatalog` clears the slot before its promise settles (see the
+      // `settle` helper), so this look is reliable without a macrotask wait.
+      if (this.catalogPending !== void 0 && this.catalogPending !== inflight) {
+        return this.catalogPending;
+      }
+    }
+    if (!force) {
+      // Two independent guards. They must not be chained with `else if`: a
+      // recorded failure would then skip the freshness check entirely, and a
+      // catalog still well inside its 30-minute TTL would be re-fetched every
+      // time the backoff window elapsed.
+      if (this.catalog.fresh()) return;
+      if (this.catalogFailedAt !== 0 && Date.now() - this.catalogFailedAt < CATALOG_RETRY_AFTER_FAILURE_MS) return;
+    }
+    // Clear the slot inside the producing tick, not in a trailing `.finally`:
+    // a `.finally` handler runs only after the promise it returns has settled,
+    // so a forced caller awaiting the flight could still see the stale slot.
+    const settle = () => {
+      if (this.catalogPending === flight) this.catalogPending = void 0;
+    };
+    const flight = this.fetchCatalog(signal).then(
+      (value) => {
+        settle();
+        return value;
+      },
+      (error) => {
+        settle();
+        throw error;
+      }
+    );
+    this.catalogPending = flight;
+    return flight;
+  }
+  /** One catalog fetch. Split out so `refreshCatalog` owns only the slot. */
+  async fetchCatalog(signal) {
+    this.credentials.invalidate();
+    let credential;
+    try {
+      credential = await this.resolveCredential();
+    } catch (error) {
+      this.catalogFailedAt = Date.now();
+      this.logger?.warn?.(
+        `dsh-connect-qoder[pi]: ${this.region.displayName} credential resolution failed; serving cached catalog`,
+        error
+      );
+      return;
+    }
+    if (credential === void 0) {
+      // No usable sign-in. Back off like every other failure: without this the
+      // request path re-runs a full credential read (SQLite + possibly a 30s
+      // PowerShell unwrap) on every single request.
+      this.catalogFailedAt = Date.now();
+      return;
+    }
     try {
       const raw = await fetchModels(this.region, credential, signal);
       const entries = raw.map(normalizeEntry);
-      if (entries.length > 0) this.catalog.replace(entries);
+      if (entries.length > 0) {
+        this.catalog.replace(entries);
+        this.catalogFailedAt = 0;
+        return;
+      }
+      this.catalogFailedAt = Date.now();
+      this.logger?.warn?.(
+        `dsh-connect-qoder[pi]: ${this.region.displayName} catalog came back empty; serving cached catalog`
+      );
     } catch (error) {
+      this.catalogFailedAt = Date.now();
       this.logger?.warn?.(
         `dsh-connect-qoder[pi]: ${this.region.displayName} catalog refresh failed; serving cached catalog`,
         error
@@ -2541,6 +2790,13 @@ function mergeTraeModelSources(remote, wire) {
     });
   }
   return result;
+}
+function isAgentInternalModel(model) {
+  // Match on the wire id only. The display name is user-facing text and may
+  // legitimately contain "PayGo"; matching it would drop a real model from the
+  // roster. Internal ids are machine-generated and stable.
+  const id = typeof model?.id === "string" ? model.id.trim().toLowerCase() : "";
+  return id.startsWith("search_agent_") || id.includes("paygo");
 }
 function applyContextBudgets(catalog, budgets = {}) {
   return catalog.map((model) => ({
@@ -3285,13 +3541,16 @@ var TraeCredentialStore = class {
   */
   async readAll() {
     const { credentials: desktop } = await this.readDesktopAll();
-    const credentials = [...desktop.filter((credential) => this.matchesRegion(credential))];
-    for (const own of await this.readOwns()) {
-      if (!this.matchesRegion(own)) continue;
-      if (credentials.some((credential) => traeAccountId(credential) === traeAccountId(own))) continue;
-      credentials.push(own);
-    }
-    return credentials;
+    const byAccount = /* @__PURE__ */ new Map();
+    const consider = (credential) => {
+      if (!this.matchesRegion(credential)) return;
+      const id = traeAccountId(credential);
+      const incumbent = byAccount.get(id);
+      if (incumbent === void 0 || credential.expiresAtMs > incumbent.expiresAtMs) byAccount.set(id, credential);
+    };
+    for (const credential of desktop) consider(credential);
+    for (const own of await this.readOwns()) consider(own);
+    return [...byAccount.values()];
   }
   /**
   * Which paths were tried and why each one failed. Read-only and token-free:
@@ -3426,7 +3685,13 @@ var REFRESH_CONTRACT = {
   },
   solo: {
     path: "/cloudide/api/v3/trae/oauth/ExchangeToken",
-    clientId: "ono9krqynydwx5",
+    // Verified 2026-10-12 against a live TRAE SOLO CN install: the SOLO
+    // refresh token is bound to the SOLO client id, not the IDE's. Sending
+    // `ono9krqynydwx5` (the CN/SG IDE id) is rejected with 400 / code 10101
+    // "refresh token is not matched to the client", which surfaces as the
+    // provider disappearing from the model list. With `en1oxy7wnw8j9n` the
+    // same host+path answers 200 and returns a token.
+    clientId: "en1oxy7wnw8j9n",
     deviceInfo: false
   },
   "solo-sg": {
@@ -3663,20 +3928,21 @@ function originIsLoopback2(origin) {
     return false;
   }
 }
-function writeJson(res, status, body) {
+function writeJson(res, status, body, extraHeaders = void 0) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json",
-    "Content-Length": Buffer.byteLength(payload)
+    "Content-Length": Buffer.byteLength(payload),
+    ...extraHeaders ?? {}
   });
   res.end(payload);
 }
-function writeError2(res, status, kind, message) {
+function writeError2(res, status, kind, message, extraHeaders = void 0) {
   writeJson(res, status, { error: {
     message,
     type: kind,
     code: kind
-  } });
+  } }, extraHeaders);
 }
 function readBody2(req) {
   return new Promise((resolve, reject) => {
@@ -3696,6 +3962,7 @@ function readBody2(req) {
 function createTraeShim(options) {
   const injectedSecret = options?.["secret"];
   const preferredPort = options?.["preferredPort"];
+  const refreshCatalog = options?.["refreshCatalog"];
   const secret = typeof injectedSecret === "string" && injectedSecret.length > 0 ? injectedSecret : (0, import_node_crypto5.randomBytes)(32).toString("base64url");
   const sockets = /* @__PURE__ */ new Set();
   const server = (0, import_node_http2.createServer)((req, res) => {
@@ -3746,6 +4013,28 @@ function createTraeShim(options) {
       if (!originIsLoopback2(req.headers.origin)) return writeError2(res, 403, "origin_not_allowed", "Origin must be loopback");
       if (!bearerOk(req)) return writeError2(res, 401, "unauthorized", "Missing or invalid bearer");
       const url = req.url ?? "/";
+      // Only `/v1/models` gates on the directory. Chat passes its model id
+      // through when the wire map cannot resolve it, so a cold or failed
+      // discovery must not turn a usable chat request into a 503.
+      const modelsRoute = req.method === "GET" && (url === "/v1/models" || url === "/v1/models/");
+      if (modelsRoute && typeof refreshCatalog === "function") {
+        const haveModels = typeof options.discoveryReady === "function" ? options.discoveryReady() : options.catalog.current().length > 0;
+        // Always trigger a refresh \u2014 do not gate it on an empty catalog. Same
+        // reason as the Qoder shim: a non-empty directory still needs the TTL
+        // to be able to fire, otherwise a directory fetched once is never
+        // re-checked and partial directories are never completed. When
+        // `haveModels` is true the request serves immediately and the refresh
+        // runs in the background; `refreshCatalog` returns early on TTL /
+        // backoff, so a fresh directory costs nothing.
+        const refreshed = refreshCatalog().catch((error) => {
+          options?.logger?.warn?.("dsh-connect-trae: \u8BF7\u6C42\u524D\u6A21\u578B\u76EE\u5F55\u5237\u65B0\u5931\u8D25\uFF0C\u4F7F\u7528\u7F13\u5B58\u76EE\u5F55", error);
+        });
+        if (!haveModels) await refreshed;
+        const serviceable = typeof options.hasServiceableDirectory === "function" ? options.hasServiceableDirectory() : options.catalog.current().length > 0;
+        if (!serviceable) {
+          return writeError2(res, 503, "model_directory_unavailable", "Trae model directory is not available yet; retry shortly", { "Retry-After": "5" });
+        }
+      }
       if (req.method === "GET" && (url === "/healthz" || url === "/healthz/")) return writeJson(res, 200, { ok: true });
       if (req.method === "GET" && (url === "/v1/models" || url === "/v1/models/")) return writeJson(res, 200, {
         object: "list",
@@ -4076,6 +4365,20 @@ var TraeSoloUpstreamClient = class {
   * paygo variants) never surface even though they appear here.
   */
   async fetchModels(signal) {
+    return (await this.fetchModelsDetailed(signal)).models;
+  }
+  /**
+  * Read the callable roster, keeping the per-function failures.
+  *
+  * Returns `{ models, failures }`. A partial union is still returned: the
+  * models the answering functions listed are callable, and refusing them
+  * would take the whole region down for an account that has no access to one
+  * of the modes — a deterministic condition, not a transient one. `failures`
+  * lets the caller retry instead of caching the gap for a full directory TTL.
+  *
+  * @returns `{ models, failures }`; throws only when nothing was discovered.
+  */
+  async fetchModelsDetailed(signal) {
     const [credential, identity] = await Promise.all([this.options.credential(), this.options.identity()]);
     const region = regionOfCredential(credential);
     const base = this.options.baseUrl ?? REGION_GATEWAYS[region].chat;
@@ -4113,7 +4416,7 @@ var TraeSoloUpstreamClient = class {
     }
     const models = [...byId.values()];
     if (models.length === 0) throw new Error(`Trae SOLO models response contained no models (${failures.join("; ") || "empty directory"})`);
-    return models;
+    return { models, failures };
   }
   /** Merge one function's config list into the shared catalogue (first wins). */
   collectModels(list, directoryFunction, byId) {
@@ -4873,10 +5176,17 @@ function toCheckin(status) {
 
 // src/trae/runtime.js
 var REGION_KEYS = ["cn", "ai"];
+var CATALOG_TTL_MS2 = 30 * 60 * 1e3;
+var CATALOG_RETRY_AFTER_FAILURE_MS2 = 60 * 1e3;
 var RegionStack = class {
   constructor(region, logger, cacheRoot, endpoints, portIndex = 0) {
     this.endpoints = endpoints;
     this.portIndex = portIndex;
+    this.modelsDiscoveredAt = 0;
+    this.modelsReady = false;
+    this.modelsComplete = false;
+    this.modelsPending = void 0;
+    this.modelsFailedAt = 0;
     this.region = region;
     this.logger = logger;
     this.catalog = new TraeCatalog(region);
@@ -4884,10 +5194,10 @@ var RegionStack = class {
       const store = this.store;
       const hint = region === "ai" ? "solo-sg" : "cn";
       try {
-        const credential = await store.resolve();
+        const credential = await store.current();
         const candidates = store.candidates();
         return await resolveTraeIdentity(
-          candidates.filter((c) => c.edition === credential.edition),
+          credential === void 0 ? [] : candidates.filter((c) => c.edition === credential.edition),
           hint
         );
       } catch {
@@ -4926,6 +5236,26 @@ var RegionStack = class {
       catalog: this.catalog,
       client: this.delegating,
       logger: this.logger,
+      // Lets a request refresh the directory, mirroring what the Pi port does
+      // from `auth.apiKey.resolve()`.
+      refreshCatalog: () => this.refreshCatalog(),
+      // Whether live discovery has completed at least once.
+      //
+      // The shim must not use `catalog.current().length > 0` for this: the
+      // catalog is seeded with the static fallback at construction, so that
+      // length is non-zero before any upstream call. Waiting on it would mean
+      // never waiting — a cold-start request would then be answered with
+      // fallback ids, and a chat request could reach `TraeSoloBridge` with an
+      // empty wire map, which upstream rejects as `4001 param is invalid`.
+      // `modelsReady` is the flag that actually tracks a completed discovery.
+      discoveryReady: () => this.modelsReady,
+      // Whether there is any directory a request can be served from. Unlike
+      // `discoveryReady`, this is false only when *nothing* usable has ever
+      // landed — the static fallback does not count, because its wire entries
+      // do not resolve and the upstream would reject the ids. The shim uses
+      // this after a failed wait to answer with a retryable error instead of
+      // serving fallback models.
+      hasServiceableDirectory: () => this.modelsReady,
       // Absent on the Pi port, which keeps its original random-per-process
       // behaviour.
       ...this.endpoints === void 0 ? {} : {
@@ -4954,22 +5284,140 @@ var RegionStack = class {
    * upstream answers `4001 param is invalid`. Discovery is cached after the
    * first success, and a failure resets the cache so the next request retries.
    */
-  async ensureReady() {
+  async ensureReady({ rediscover = false, signal } = {}) {
+    // Claim the discovery slot *before* the `ensureShim()` await. Starting the
+    // flight afterwards leaves a window in which a concurrent caller sees
+    // `modelsPending === undefined` and starts a second discovery — the exact
+    // duplicate-fetch race the single-flight slot exists to prevent.
+    const needsDiscovery = (this.modelsReady === false || rediscover) && this.modelsPending === void 0;
+    if (needsDiscovery) {
+      this.modelsPending = this.runDiscovery(signal);
+    }
     const shim = await this.ensureShim();
-    if (this.modelsReady === void 0) {
-      this.modelsReady = this.discoverModels().then((models) => {
-        if (models.length > 0) {
-          this.catalog.set(deriveCatalog(sanitizeCatalog(models), /* @__PURE__ */ new Set(), {}));
+    if (this.modelsPending !== void 0) await this.modelsPending;
+    return shim;
+  }
+  /** One discovery flight; owns the `modelsPending` slot. */
+  runDiscovery(signal) {
+    // Clear the slot inside the same tick that produces the result, not in a
+    // trailing `.finally`. A `.finally` handler runs after the promise it
+    // returns has already settled, so a forced caller awaiting the flight
+    // could still observe the stale slot and mistake it for a new one.
+    const settle = (ok) => {
+      if (this.modelsPending === flight) this.modelsPending = void 0;
+      return ok;
+    };
+    const flight = this.discoverModels(signal).then((outcome) => {
+        if (outcome.models.length === 0) {
+          this.modelsFailedAt = Date.now();
+          this.modelsComplete = false;
+          this.logger?.warn?.(
+            `trae: model directory unavailable for ${this.region}; keeping the previous directory`,
+            outcome.failures
+          );
+          return settle(false);
         }
-        return true;
+        this.applyDirectory(outcome.models, outcome.wire);
+        this.modelsReady = true;
+        if (outcome.complete) {
+          this.modelsDiscoveredAt = Date.now();
+          this.modelsFailedAt = 0;
+          this.modelsComplete = true;
+        } else {
+          this.modelsFailedAt = Date.now();
+          this.modelsComplete = false;
+          this.logger?.warn?.(
+            `trae: model directory for ${this.region} is incomplete; serving it but retrying on the next request`,
+            outcome.failures
+          );
+        }
+        return settle(true);
       }).catch((error) => {
         this.logger?.warn?.(`trae: model directory discovery failed for ${this.region}`, error);
-        this.modelsReady = void 0;
-        return false;
+        this.modelsFailedAt = Date.now();
+        this.modelsComplete = false;
+        return settle(false);
       });
+    return flight;
+  }
+  /**
+   * Land a discovered directory: replace the catalog and the wire map together.
+   *
+   * Only ever called with a non-empty result, so a failed or empty discovery
+   * can never clear the maps a live request depends on.
+   *
+   * The wire map is keyed by model id, but the bridge resolves a request's
+   * `model` by display name first (`wireResolver(model) ?? wireResolver(name)`),
+   * so the display name needs its own index. Deriving it from `models` — rather
+   * than from the wire map's own keys — is what makes models whose display name
+   * differs from their id (id `glm-5.3`, name `GLM 5.3 Turbo`) still resolve.
+   */
+  applyDirectory(models, wire) {
+    // Build the maps first, then swap them in one go. Mutating the live maps
+    // in place would leave the catalog and the wire index disagreeing if any
+    // entry throws (a non-string name would raise on `.trim()`), and the shim
+    // would then 503 while `/v1/models` already showed the new roster.
+    const callableKeys = /* @__PURE__ */ new Set();
+    const byId = /* @__PURE__ */ new Map();
+    const byName = /* @__PURE__ */ new Map();
+    for (const model of models) {
+      const id = String(model.id).trim();
+      const name = String(model.name).trim();
+      const key = name.toLowerCase();
+      callableKeys.add(id.toLowerCase());
+      callableKeys.add(key);
+      const target = wire.get(model.id);
+      if (target === void 0) continue;
+      byId.set(model.id, target);
+      byName.set(key, target);
     }
-    await this.modelsReady;
-    return shim;
+    const catalog = deriveCatalog(sanitizeCatalog(models), /* @__PURE__ */ new Set(), {});
+    this.catalog.set(catalog);
+    this.wire.callableKeys = callableKeys;
+    this.wire.byId = byId;
+    this.wire.byName = byName;
+    this.wire.resolved = true;
+  }
+  /**
+   * Re-discover the model directory when it has gone stale.
+   *
+   * Called once per request from the shim, the way the Pi port refreshes from
+   * `auth.apiKey.resolve()`. TTL-gated, so inside the window this is a no-op and
+   * costs nothing. On failure `modelsDiscoveredAt` is left alone, so the next
+   * request retries — same "keep the last good directory" behaviour as the
+   * Qoder side.
+   *
+   * `force` skips the TTL check so the panel's explicit "refresh" button can
+   * pick up new models inside the 30-minute window. `signal` bounds the
+   * discovery for callers that must not wait forever (activation warm-up); it
+   * belongs to the flight that created the slot, never to a joiner.
+   *
+   * @returns the shim when a discovery ran, or `null` when this was a no-op.
+   */
+  async refreshCatalog({ force = false, signal } = {}) {
+    if (this.modelsPending !== void 0) {
+      // A joiner shares the in-flight discovery. A *forced* caller (the panel's
+      // refresh button) must not inherit its stale result: wait for it to
+      // settle, then run one more discovery below. `runDiscovery` clears the
+      // slot before its promise settles, so a fresh look at `modelsPending`
+      // after the await is reliable.
+      const inflight = this.modelsPending;
+      if (!force) return inflight;
+      try {
+        await inflight;
+      } catch {
+      }
+      if (this.modelsPending !== void 0 && this.modelsPending !== inflight) {
+        return this.modelsPending;
+      }
+    }
+    if (!force) {
+      // Two independent guards, not an `else if` chain — a recorded failure
+      // must not skip the freshness check.
+      if (this.modelsReady && this.modelsComplete && Date.now() - this.modelsDiscoveredAt < CATALOG_TTL_MS2) return null;
+      if (this.modelsFailedAt !== 0 && Date.now() - this.modelsFailedAt < CATALOG_RETRY_AFTER_FAILURE_MS2) return null;
+    }
+    return this.ensureReady({ rediscover: true, signal });
   }
   /**
    * The loopback base URL when the shim is running, or a placeholder.
@@ -4999,30 +5447,84 @@ var RegionStack = class {
   }
   /**
    * Fetch the live model directory and merge the two Trae sources (remote
-   * skeleton + wire config names), then rebuild the callable-key maps.
+   * skeleton + wire config names).
+   *
+   * Returns an outcome instead of throwing, so the caller can tell "upstream is
+   * down" from "the account has no models" without either one wiping the
+   * directory it already serves:
+   *
+   * - `models` — the merged roster, empty when nothing could be discovered.
+   * - `wire` — id/name → `config_name` mappings for those models.
+   * - `complete` — every directory function and both sources answered. When
+   *   false, the models are still usable, but a source is missing models, so
+   *   the caller keeps retrying instead of caching the gap for 30 minutes.
+   * - `failures` — one short string per failed source/function, for the log.
+   *
+   * Nothing here mutates the live catalog or wire map: only the caller does,
+   * and only on a non-empty result.
    */
   async discoverModels(signal) {
-    const [remote, solo] = await Promise.all([
-      this.remoteCatalog.fetchModels(signal).catch(() => []),
-      this.upstream.fetchModels(signal).catch(() => [])
+    const [remoteResult, soloResult] = await Promise.all([
+      this.remoteCatalog.fetchModels(signal).then(
+        (models) => ({ models, failures: [] }),
+        (error) => ({ models: [], failures: [`remote: ${String(error).slice(0, 120)}`] })
+      ),
+      // The SOLO source exposes per-function failures alongside a partial
+      // roster; `fetchModels` is the plain-array form for callers that do not
+      // care. Fall back when an older extraction lacks the detailed variant.
+      typeof this.upstream.fetchModelsDetailed === "function" ? this.upstream.fetchModelsDetailed(signal).then(
+        (result) => ({ models: result.models, failures: result.failures ?? [] }),
+        (error) => ({ models: [], failures: [`solo: ${String(error).slice(0, 120)}`] })
+      ) : this.upstream.fetchModels(signal).then(
+        (models) => ({ models, failures: [] }),
+        (error) => ({ models: [], failures: [`solo: ${String(error).slice(0, 120)}`] })
+      )
     ]);
-    const merged = mergeTraeModelSources(remote, solo);
-    this.wire.callableKeys.clear();
-    for (const model of merged) {
-      this.wire.callableKeys.add(model.id.trim().toLowerCase());
-      this.wire.callableKeys.add(model.name.trim().toLowerCase());
-    }
-    this.wire.resolved = merged.length > 0;
-    this.wire.byId.clear();
-    this.wire.byName.clear();
-    for (const model of merged) {
-      if (model.wireConfigName !== void 0) {
-        const target = { configName: model.wireConfigName, ...model.wireFunction === void 0 ? {} : { function: model.wireFunction } };
-        this.wire.byId.set(model.id, target);
-        this.wire.byName.set(model.name.trim().toLowerCase(), target);
+    const failures = [...remoteResult.failures, ...soloResult.failures];
+    const merged = mergeTraeModelSources(remoteResult.models, soloResult.models);
+    if (merged.length === 0 && soloResult.models.length > 0) {
+      failures.push("remote: unavailable; serving the SOLO roster without the remote skeleton");
+      const publicSoloModels = soloResult.models.filter((model) => !isAgentInternalModel(model));
+      if (publicSoloModels.length < soloResult.models.length) {
+        failures.push(
+          `remote: dropped ${soloResult.models.length - publicSoloModels.length} agent-internal model(s) from the fallback roster`
+        );
+      }
+      for (const model of publicSoloModels) {
+        merged.push({
+          id: model.id,
+          name: model.name,
+          input: ["text"],
+          ...model.contextWindow === void 0 ? {} : { contextWindow: model.contextWindow },
+          ...model.maxTokens === void 0 ? {} : { maxTokens: model.maxTokens },
+          ...model.creditMultiplier === void 0 ? {} : { creditMultiplier: model.creditMultiplier },
+          ...model.reasoning === void 0 ? {} : {
+            reasoning: model.reasoning,
+            // Same mapping `mergeTraeModelSources` applies. Without it the
+            // bridge treats every effort as unsupported and silently drops
+            // `reasoning_effort` from the request (see `TraeSoloBridge`).
+            reasoningEfforts: Object.fromEntries(model.reasoning.supported.map((effort) => [effort, effort === "low" ? "light" : effort === "xhigh" ? "extra_high" : "high"]))
+          },
+          ...model.id === "" ? {} : { wireConfigName: model.id },
+          ...model.function === void 0 ? {} : { wireFunction: model.function }
+        });
       }
     }
-    return merged;
+    const wire = /* @__PURE__ */ new Map();
+    for (const model of merged) {
+      if (model.wireConfigName !== void 0) {
+        wire.set(model.id, {
+          configName: model.wireConfigName,
+          ...model.wireFunction === void 0 ? {} : { function: model.wireFunction }
+        });
+      }
+    }
+    return {
+      models: merged,
+      wire,
+      complete: failures.length === 0,
+      failures
+    };
   }
 };
 async function createTraeStacks({ cacheRoot, logger, endpoints }) {
@@ -5359,13 +5861,13 @@ var plugin = {
     }
     const deadline = () => AbortSignal.any([ctx.signal, AbortSignal.timeout(WARM_TIMEOUT_MS)]);
     let warmPromise = Promise.resolve();
-    const startWarm = () => {
+    const startWarm = (force = false) => {
       warmPromise = (async () => {
         for (const runtime of qoderRuntimes) {
           try {
             const credential = await runtime.resolveCredential();
             if (!isCredentialUsable(credential)) continue;
-            await runtime.refreshCatalog(deadline());
+            await runtime.refreshCatalog(deadline(), { force });
             await runtime.ensureShim();
           } catch (error) {
             logger.warn(`qoder ${runtime.region.id}: \u9884\u70ED\u5931\u8D25`, error instanceof Error ? error.message : String(error));
@@ -5375,7 +5877,8 @@ var plugin = {
           try {
             const credential = await stack.store.resolve().catch(() => void 0);
             if (credential === void 0) continue;
-            await stack.ensureReady();
+            await stack.ensureShim();
+            await stack.refreshCatalog({ force, signal: deadline() });
           } catch (error) {
             logger.warn(`trae ${stack.region}: \u9884\u70ED\u5931\u8D25`, error instanceof Error ? error.message : String(error));
           }
@@ -5404,7 +5907,7 @@ var plugin = {
       return readState();
     });
     ctx.registerIpc(IPC.REFRESH, async () => {
-      await startWarm();
+      await startWarm(true);
       return readState();
     });
     ctx.registerIpc(IPC.USAGE, async () => ({
